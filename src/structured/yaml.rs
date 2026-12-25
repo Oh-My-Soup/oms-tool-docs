@@ -176,6 +176,15 @@ fn check_no_anchor_or_alias(token: &str, line_no: usize) -> Result<(), DocsError
     Ok(())
 }
 
+fn check_yaml_depth(depth: usize) -> Result<(), DocsError> {
+    if depth >= MAX_YAML_DEPTH {
+        return Err(DocsError::LimitExceeded(format!(
+            "YAML nesting depth exceeds limit ({MAX_YAML_DEPTH})"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_block(
     lines: &[YamlLine<'_>],
     pos: &mut usize,
@@ -183,11 +192,7 @@ fn parse_block(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(DocsError::LimitExceeded(format!(
-            "YAML nesting depth exceeds limit ({MAX_YAML_DEPTH})"
-        )));
-    }
+    check_yaml_depth(depth)?;
     let Some(line) = lines.get(*pos) else {
         budget.record_node()?;
         return Ok(Value::Null);
@@ -215,8 +220,10 @@ fn parse_sequence(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
+    check_yaml_depth(depth)?;
     budget.record_node()?;
     let mut items = Vec::new();
+    let item_depth = depth.saturating_add(1);
 
     while let Some(line) = lines.get(*pos) {
         if line.indent < expected_indent {
@@ -231,6 +238,7 @@ fn parse_sequence(
         if !is_sequence_item(line.content) {
             break;
         }
+        check_yaml_depth(item_depth)?;
         let line_no = line.line_no;
         let rest = line.content.strip_prefix("- ").map_or("", str::trim_start);
         *pos = pos.saturating_add(1);
@@ -238,13 +246,7 @@ fn parse_sequence(
         if rest.is_empty() {
             if let Some(next_line) = lines.get(*pos) {
                 if next_line.indent > expected_indent {
-                    let child = parse_block(
-                        lines,
-                        pos,
-                        next_line.indent,
-                        depth.saturating_add(1),
-                        budget,
-                    )?;
+                    let child = parse_block(lines, pos, next_line.indent, item_depth, budget)?;
                     items.push(child);
                 } else {
                     budget.record_node()?;
@@ -259,6 +261,7 @@ fn parse_sequence(
 
         if let Some((key_raw, val_raw)) = split_mapping_entry(rest) {
             let item_indent = expected_indent.saturating_add(2);
+            let value_depth = item_depth.saturating_add(1);
             let mut map = Map::new();
             budget.record_node()?;
             let key = parse_yaml_key(key_raw, line_no)?;
@@ -268,7 +271,7 @@ fn parse_sequence(
                 item_indent,
                 lines,
                 pos,
-                depth.saturating_add(1),
+                value_depth,
                 budget,
             )?;
             map.insert(key, first_val);
@@ -301,7 +304,7 @@ fn parse_sequence(
                     item_indent,
                     lines,
                     pos,
-                    depth.saturating_add(1),
+                    value_depth,
                     budget,
                 )?;
                 map.insert(k2, v2);
@@ -312,7 +315,7 @@ fn parse_sequence(
             budget.record_node()?;
             items.push(Value::String(scalar));
         } else {
-            let value = parse_value_expr(rest, line_no, depth.saturating_add(1), budget)?;
+            let value = parse_value_expr(rest, line_no, item_depth, budget)?;
             items.push(value);
         }
     }
@@ -327,8 +330,10 @@ fn parse_mapping(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
+    check_yaml_depth(depth)?;
     budget.record_node()?;
     let mut map = Map::new();
+    let value_depth = depth.saturating_add(1);
 
     while let Some(line) = lines.get(*pos) {
         if line.indent < expected_indent {
@@ -359,7 +364,7 @@ fn parse_mapping(
             expected_indent,
             lines,
             pos,
-            depth.saturating_add(1),
+            value_depth,
             budget,
         )?;
         map.insert(key, value);
@@ -377,6 +382,7 @@ fn parse_mapping_value(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
+    check_yaml_depth(depth)?;
     let trimmed = val_raw.trim();
     if is_block_scalar_indicator(trimmed) {
         let scalar = consume_block_scalar(trimmed, parent_indent, lines, pos);
@@ -493,19 +499,15 @@ fn parse_value_expr(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
-    if depth >= MAX_YAML_DEPTH {
-        return Err(DocsError::LimitExceeded(format!(
-            "YAML nesting depth exceeds limit ({MAX_YAML_DEPTH})"
-        )));
-    }
+    check_yaml_depth(depth)?;
     let trimmed = raw.trim();
     check_no_anchor_or_alias(trimmed, line_no)?;
 
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        return parse_flow_array(trimmed, line_no, depth.saturating_add(1), budget);
+        return parse_flow_array(trimmed, line_no, depth, budget);
     }
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return parse_flow_object(trimmed, line_no, depth.saturating_add(1), budget);
+        return parse_flow_object(trimmed, line_no, depth, budget);
     }
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         budget.record_node()?;
@@ -516,12 +518,16 @@ fn parse_value_expr(
     Ok(parse_plain_scalar(trimmed))
 }
 
-fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, DocsError> {
+fn split_flow_items(
+    inner: &str,
+    line_no: usize,
+    base_depth: usize,
+) -> Result<Vec<&str>, DocsError> {
     let mut items = Vec::new();
     let bytes = inner.as_bytes();
     let mut start = 0_usize;
     let mut pos = 0_usize;
-    let mut depth = 0_usize;
+    let mut bracket_depth = 0_usize;
     let mut in_quote: Option<u8> = None;
 
     while let Some(&byte) = bytes.get(pos) {
@@ -542,15 +548,18 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, DocsError>
         }
         match byte {
             b'"' | b'\'' => in_quote = Some(byte),
-            b'[' | b'{' => depth = depth.saturating_add(1),
+            b'[' | b'{' => {
+                bracket_depth = bracket_depth.saturating_add(1);
+                check_yaml_depth(base_depth.saturating_add(bracket_depth))?;
+            }
             b']' | b'}' => {
-                depth = depth.checked_sub(1).ok_or_else(|| {
+                bracket_depth = bracket_depth.checked_sub(1).ok_or_else(|| {
                     DocsError::StructuredParse(format!(
                         "unbalanced flow bracket in YAML at line {line_no}"
                     ))
                 })?;
             }
-            b',' if depth == 0 => {
+            b',' if bracket_depth == 0 => {
                 let piece = inner.get(start..pos).unwrap_or("").trim();
                 if !piece.is_empty() {
                     if items.len() >= MAX_YAML_NODES {
@@ -567,7 +576,7 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, DocsError>
         pos = pos.saturating_add(1);
     }
 
-    if in_quote.is_some() || depth != 0 {
+    if in_quote.is_some() || bracket_depth != 0 {
         return Err(DocsError::StructuredParse(format!(
             "unterminated YAML flow collection at line {line_no}"
         )));
@@ -585,15 +594,17 @@ fn parse_flow_array(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
+    check_yaml_depth(depth)?;
     budget.record_node()?;
     let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("").trim();
     if inner.is_empty() {
         return Ok(Value::Array(Vec::new()));
     }
-    let parts = split_flow_items(inner, line_no)?;
+    let parts = split_flow_items(inner, line_no, depth)?;
+    let child_depth = depth.saturating_add(1);
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
-        out.push(parse_value_expr(part, line_no, depth, budget)?);
+        out.push(parse_value_expr(part, line_no, child_depth, budget)?);
     }
     Ok(Value::Array(out))
 }
@@ -604,12 +615,14 @@ fn parse_flow_object(
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<Value, DocsError> {
+    check_yaml_depth(depth)?;
     budget.record_node()?;
     let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("").trim();
     if inner.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let parts = split_flow_items(inner, line_no)?;
+    let parts = split_flow_items(inner, line_no, depth)?;
+    let child_depth = depth.saturating_add(1);
     let mut map = Map::new();
     for part in parts {
         let Some((key_raw, val_raw)) = split_mapping_entry(part) else {
@@ -618,7 +631,7 @@ fn parse_flow_object(
             )));
         };
         let key = parse_yaml_key(key_raw, line_no)?;
-        let val = parse_value_expr(val_raw, line_no, depth, budget)?;
+        let val = parse_value_expr(val_raw, line_no, child_depth, budget)?;
         map.insert(key, val);
     }
     Ok(Value::Object(map))

@@ -768,3 +768,102 @@ async fn read_json_tool_enforces_step_budget_and_cancellation_for_amplified_quer
         "expected SdkError::Cancelled for pre-cancelled signal, got {cancel_err}"
     );
 }
+
+fn build_indentless_sequence_mapping_chain(levels: usize) -> String {
+    let mut doc = String::new();
+    for level in 0..levels {
+        doc.push_str(&"  ".repeat(level));
+        doc.push_str("- a:\n");
+    }
+    doc
+}
+
+#[test]
+fn yaml_deep_indentless_sequence_mapping_chain_fails_closed_without_stack_overflow() {
+    // Shallow indentless sequence-mapping nesting still parses accurately.
+    let shallow = "- a:\n  - b:\n    - c: 42\n";
+    let parsed = StructuredQueryEngine::parse_document(StructuredFormat::Yaml, shallow).unwrap();
+    assert_eq!(parsed, json!([{"a": [{"b": [{"c": 42}]}]}]));
+
+    // 31 levels create 62 nested sequence/mapping containers (leaf null at depth 62 < 64).
+    let within_limit = build_indentless_sequence_mapping_chain(31);
+    assert!(StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &within_limit).is_ok());
+
+    // 32 levels attempt depth 64 (>= MAX_YAML_DEPTH) and must fail closed.
+    let at_limit = build_indentless_sequence_mapping_chain(32);
+    let boundary_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &at_limit).unwrap_err();
+    assert!(
+        matches!(boundary_err, DocsError::LimitExceeded(ref msg) if msg.contains("depth")),
+        "expected YAML depth LimitExceeded at 32 indentless levels, got {boundary_err}"
+    );
+
+    // Very deep indentless chains fitting inside the 16 MiB input limit must fail closed cleanly
+    // without stack overflow (3,500 levels ~ 12.3 MiB, 7,000 nested containers).
+    for levels in [500_usize, 3_500_usize] {
+        let deep = build_indentless_sequence_mapping_chain(levels);
+        let err = StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &deep).unwrap_err();
+        assert!(
+            matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("depth")),
+            "expected YAML depth LimitExceeded for {levels} indentless levels, got {err}"
+        );
+    }
+
+    // Mapping-rooted indentless sequence chains must also enforce MAX_YAML_DEPTH.
+    let mut mapping_rooted = String::from("root:\n");
+    mapping_rooted.push_str(&build_indentless_sequence_mapping_chain(64));
+    let rooted_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &mapping_rooted).unwrap_err();
+    assert!(
+        matches!(rooted_err, DocsError::LimitExceeded(ref msg) if msg.contains("depth")),
+        "expected YAML depth LimitExceeded for mapping-rooted indentless chain, got {rooted_err}"
+    );
+
+    // Deeply nested block mappings and flow arrays also fail closed at MAX_YAML_DEPTH.
+    let mut deep_mapping = String::new();
+    for level in 0..65 {
+        deep_mapping.push_str(&"  ".repeat(level));
+        deep_mapping.push_str("k:\n");
+    }
+    let mapping_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &deep_mapping).unwrap_err();
+    assert!(
+        matches!(mapping_err, DocsError::LimitExceeded(ref msg) if msg.contains("depth")),
+        "expected YAML depth LimitExceeded for deep block mapping, got {mapping_err}"
+    );
+
+    let deep_flow = format!("{}{}", "[".repeat(128), "]".repeat(128));
+    let flow_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &deep_flow).unwrap_err();
+    assert!(
+        matches!(flow_err, DocsError::LimitExceeded(ref msg) if msg.contains("depth")),
+        "expected YAML depth LimitExceeded for deep flow array, got {flow_err}"
+    );
+}
+
+#[tokio::test]
+async fn read_json_tool_rejects_deep_indentless_yaml_without_stack_overflow() {
+    // 2,500 indentless levels (~6.26 MiB) fit comfortably inside DEFAULT_MAX_INPUT_BYTES (16 MiB)
+    // and reach the YAML parser inside the blocking worker thread.
+    let deep_yaml = build_indentless_sequence_mapping_chain(2_500);
+    let proxy: Arc<dyn HostCapProxy> = Arc::new(MemoryHostProxy::from_entries(vec![(
+        "deep.yaml",
+        deep_yaml.into_bytes(),
+    )]));
+    let tool = ReadJsonTool::new();
+
+    let err = tool
+        .execute(
+            make_invocation(json!({
+                "path": "deep.yaml",
+                "query": "."
+            })),
+            make_ctx(proxy),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("depth"),
+        "expected ReadJsonTool to reject deep indentless YAML with depth error, got {err}"
+    );
+}
