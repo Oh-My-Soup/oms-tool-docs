@@ -183,9 +183,9 @@ fn embedded_module_manifest_parses_and_is_host_compatible() {
     manifest.check_host_compatibility().unwrap();
     assert_eq!(manifest.module_id.as_str(), MODULE_ID);
     assert_eq!(manifest.publisher_id.as_str(), PUBLISHER_ID);
-    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
-    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
-    assert!(manifest.entrypoint.is_some());
+    assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+    assert_eq!(manifest.transport, ModuleTransport::StaticRust);
+    assert!(manifest.entrypoint.is_none());
 
     let caps = &manifest.interfaces[0].capabilities;
     assert_eq!(caps.len(), 1);
