@@ -29,7 +29,7 @@ use crate::{
     error::DocsError,
     io_bridge::{
         default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
-        resolve_root_handle,
+        resolve_root_handle, run_blocking,
     },
 };
 
@@ -379,13 +379,13 @@ impl Tool for ReadArchiveTool {
         if action == "list" {
             let offset = input.offset.unwrap_or(0);
             let limit = input.limit.unwrap_or(DEFAULT_ARCHIVE_LIST_LIMIT);
-            let listing = inspector.list_entries(
-                relative_path.as_str(),
-                &file_bytes.bytes,
-                input.prefix.as_deref(),
-                offset,
-                limit,
-            )?;
+            let path_hint = relative_path.as_str().to_owned();
+            let prefix = input.prefix;
+            let raw_bytes = file_bytes.bytes;
+            let listing = run_blocking(&ctx.cancel, move || {
+                inspector.list_entries(&path_hint, &raw_bytes, prefix.as_deref(), offset, limit)
+            })
+            .await?;
             let raw_text = format_listing_text(&listing);
             let (text, text_truncated) = truncate_utf8_bounded(raw_text, max_output);
             let details_json = serde_json::json!({
@@ -406,11 +406,15 @@ impl Tool for ReadArchiveTool {
             });
         }
 
-        let entry_name = input.entry.as_deref().ok_or_else(|| {
+        let entry_name = input.entry.ok_or_else(|| {
             SdkError::InvalidArgument("read_archive action=\"read\" requires `entry`".to_owned())
         })?;
-        let extracted =
-            inspector.extract_entry(relative_path.as_str(), &file_bytes.bytes, entry_name)?;
+        let path_hint = relative_path.as_str().to_owned();
+        let raw_bytes = file_bytes.bytes;
+        let extracted = run_blocking(&ctx.cancel, move || {
+            inspector.extract_entry(&path_hint, &raw_bytes, &entry_name)
+        })
+        .await?;
 
         let Ok(utf8_text) = String::from_utf8(extracted.bytes) else {
             let msg = format!(

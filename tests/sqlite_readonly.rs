@@ -6,14 +6,16 @@ use std::{fs, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BranchId, ContentBlock, LogicalCallId, RelativeResourcePath, SessionId, ToolInvocation, TurnId,
+    BranchId, CapabilitySpec, ContentBlock, FsConstraints, LogicalCallId, RelativeResourcePath,
+    ResourceHandleId, SessionId, ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, EarlierSettled, HostCapProxy, HostFsListRequest, HostFsListResponse,
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_docs::{
-    DocsError, ReadSqliteTool, SqliteInspector, SqliteLimits, validate_readonly_sql,
+    DocsError, ReadSqliteTool, SQLITE_MAX_COLUMNS, SqliteInspector, SqliteLimits,
+    validate_readonly_sql,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -291,4 +293,224 @@ fn sqlite_confined_reader_rejects_symlink_escaping_workspace() {
 
     workspace.close().unwrap();
     outside.close().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_tool_bounds_tables_and_schema_output_to_max_output_bytes() {
+    let workspace = TempDir::new().unwrap();
+    let db_path = workspace.path().join("wide.sqlite");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE alpha_records (id INTEGER PRIMARY KEY, col_one TEXT, col_two TEXT, col_three TEXT, col_four TEXT);
+         CREATE TABLE beta_records (id INTEGER PRIMARY KEY, details TEXT);
+         CREATE TABLE gamma_records (id INTEGER PRIMARY KEY, payload TEXT);
+         INSERT INTO alpha_records VALUES (1, 'first-value', 'second-value', 'third-value', 'fourth-value');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let tool = ReadSqliteTool::new().with_workspace_root(workspace.path());
+    let deny_proxy: Arc<dyn HostCapProxy> = Arc::new(oms_sdk::DenyAllHostCapProxy::new("local"));
+
+    // `action="tables"` must respect `max_output_bytes` and set `truncated` in both formats.
+    for format in ["table", "json"] {
+        let out = tool
+            .execute(
+                make_invocation(serde_json::json!({
+                    "path": "wide.sqlite",
+                    "action": "tables",
+                    "format": format,
+                    "max_output_bytes": 24
+                })),
+                make_ctx(Arc::clone(&deny_proxy)),
+            )
+            .await
+            .unwrap();
+        let ContentBlock::Text { text } = &out.content_blocks[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            text.len() <= 24,
+            "tables ({format}) exceeded max_output_bytes: {} bytes",
+            text.len()
+        );
+        assert_eq!(out.details_json["truncated"], true);
+    }
+
+    // `action="schema"` with `format="table"` must bound create_sql + sample table combined.
+    for cap in [32_usize, 140_usize] {
+        let out = tool
+            .execute(
+                make_invocation(serde_json::json!({
+                    "path": "wide.sqlite",
+                    "action": "schema",
+                    "table": "alpha_records",
+                    "format": "table",
+                    "max_output_bytes": cap
+                })),
+                make_ctx(Arc::clone(&deny_proxy)),
+            )
+            .await
+            .unwrap();
+        let ContentBlock::Text { text } = &out.content_blocks[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            text.len() <= cap,
+            "schema (cap={cap}) exceeded max_output_bytes: {} bytes",
+            text.len()
+        );
+        assert_eq!(out.details_json["truncated"], true);
+    }
+
+    workspace.close().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_query_preserves_duplicate_column_names_and_enforces_column_and_row_byte_caps() {
+    let workspace = TempDir::new().unwrap();
+    let db_path = workspace.path().join("joins.sqlite");
+    create_sample_db(&db_path);
+
+    // Duplicate column names (including collision with an explicit `id_2`) must not overwrite values.
+    let mut inspector = SqliteInspector::open_confined(
+        workspace.path(),
+        &RelativeResourcePath::parse("joins.sqlite").unwrap(),
+        SqliteLimits::default(),
+    )
+    .unwrap();
+    let dup_res = inspector
+        .execute_readonly_query(
+            "SELECT a.id, b.id, 999 AS id_2 FROM items a JOIN items b ON b.id = a.id + 1 WHERE a.id = 1",
+            None,
+            &CancelSignal::never(),
+        )
+        .unwrap();
+    assert_eq!(dup_res.columns, vec!["id", "id_3", "id_2"]);
+    assert_eq!(dup_res.rows.len(), 1);
+    assert_eq!(dup_res.rows[0]["id"], 1);
+    assert_eq!(dup_res.rows[0]["id_3"], 2);
+    assert_eq!(dup_res.rows[0]["id_2"], 999);
+
+    // Exceeding `SQLITE_MAX_COLUMNS` must be rejected by SQLite.
+    let too_many_cols = usize::try_from(SQLITE_MAX_COLUMNS).unwrap() + 5;
+    let wide_select = format!("SELECT {}", vec!["1"; too_many_cols].join(", "));
+    let col_err = inspector
+        .execute_readonly_query(&wide_select, None, &CancelSignal::never())
+        .unwrap_err();
+    assert!(
+        matches!(col_err, DocsError::Sqlite(_)),
+        "expected SQLite column limit error, got {col_err}"
+    );
+    drop(inspector);
+
+    // Per-row byte cap must truncate mid-row without materializing giant subsequent columns.
+    let tight_limits = SqliteLimits {
+        max_result_bytes: 256,
+        ..SqliteLimits::default()
+    };
+    let mut bounded_inspector = SqliteInspector::open_confined(
+        workspace.path(),
+        &RelativeResourcePath::parse("joins.sqlite").unwrap(),
+        tight_limits,
+    )
+    .unwrap();
+    let huge_row = bounded_inspector
+        .execute_readonly_query(
+            "SELECT printf('%.*c', 50000, 'x') AS first_col, printf('%.*c', 50000, 'y') AS second_col",
+            None,
+            &CancelSignal::never(),
+        )
+        .unwrap();
+    assert!(huge_row.truncated);
+    assert_eq!(huge_row.rows.len(), 1);
+    assert!(huge_row.rows[0]["first_col"].as_str().unwrap().len() <= 256);
+    assert!(!huge_row.rows[0].contains_key("second_col"));
+    drop(bounded_inspector);
+
+    workspace.close().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_tool_respects_narrow_fs_read_grant_workspace_root_handle_and_cancellation() {
+    let workspace = TempDir::new().unwrap();
+    let db_path = workspace.path().join("small.sqlite");
+    create_sample_db(&db_path);
+
+    let tool = ReadSqliteTool::new().with_workspace_root(workspace.path());
+    let deny_proxy: Arc<dyn HostCapProxy> = Arc::new(oms_sdk::DenyAllHostCapProxy::new("local"));
+
+    // Narrow valid FsRead grant (1 MiB < default 16 MiB) must succeed on small SQLite file.
+    let mut narrow_ok = make_invocation(serde_json::json!({
+        "path": "small.sqlite",
+        "action": "tables"
+    }));
+    narrow_ok.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(1_048_576),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: vec!["sqlite".to_owned()],
+        },
+    }];
+    let ok_res = tool
+        .execute(narrow_ok, make_ctx(Arc::clone(&deny_proxy)))
+        .await
+        .unwrap();
+    assert!(!ok_res.is_error);
+
+    // Grant smaller than actual SQLite file size must fail closed with CapabilityDenied.
+    let mut too_small_grant = make_invocation(serde_json::json!({
+        "path": "small.sqlite",
+        "action": "tables"
+    }));
+    too_small_grant.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(64),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let denied_size = tool
+        .execute(too_small_grant, make_ctx(Arc::clone(&deny_proxy)))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_size, SdkError::CapabilityDenied(_)));
+
+    // Unbound root_handle must fail closed in workspace_root mode even with empty grants.
+    let unbound_handle = make_invocation(serde_json::json!({
+        "root_handle": "other-root",
+        "path": "small.sqlite",
+        "action": "tables"
+    }));
+    let denied_handle = tool
+        .execute(unbound_handle, make_ctx(Arc::clone(&deny_proxy)))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied_handle, SdkError::CapabilityDenied(_)));
+
+    // Pre-cancelled context must abort before local reads.
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancelled_ctx = ToolExecutionContext {
+        host_caps: deny_proxy,
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel: cancel_signal,
+        earlier_settled: EarlierSettled::default(),
+    };
+    let cancelled_err = tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "small.sqlite" })),
+            cancelled_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancelled_err, SdkError::Cancelled(_)));
+
+    workspace.close().unwrap();
 }

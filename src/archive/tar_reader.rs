@@ -54,6 +54,29 @@ fn validate_tar_entry_type(
     }
 }
 
+fn validate_tar_root_dot_entry(
+    entry_type: EntryType,
+    raw_path: &str,
+    size: u64,
+    budget: &mut DecompressionBudget,
+) -> Result<(), DocsError> {
+    let kind = validate_tar_entry_type(entry_type, raw_path)?;
+    if size > 0 {
+        budget.account_declared_entry(size, size, raw_path)?;
+    }
+    if kind != ArchiveEntryKind::Directory {
+        return Err(DocsError::ZipSlip(format!(
+            "tar root-dot entry `{raw_path}` must be a regular directory"
+        )));
+    }
+    if size > 0 {
+        return Err(DocsError::ZipSlip(format!(
+            "tar root-dot directory entry `{raw_path}` must not carry file payload"
+        )));
+    }
+    Ok(())
+}
+
 fn list_tar_stream<R: Read>(
     reader: R,
     policy: &DecompressionPolicy,
@@ -75,13 +98,15 @@ fn list_tar_stream<R: Read>(
         let raw_path = raw_path_cow
             .to_str()
             .ok_or_else(|| DocsError::ZipSlip("tar entry path is not valid UTF-8".to_owned()))?;
+        let size = entry.size();
+        let entry_type = entry.header().entry_type();
         let Some(clean_path) = validate_archive_entry_path(raw_path)? else {
+            validate_tar_root_dot_entry(entry_type, raw_path, size, &mut budget)?;
             continue;
         };
 
-        let kind = validate_tar_entry_type(entry.header().entry_type(), &clean_path)?;
-        let size = entry.size();
-        if kind == ArchiveEntryKind::File {
+        let kind = validate_tar_entry_type(entry_type, &clean_path)?;
+        if kind == ArchiveEntryKind::File || size > 0 {
             // For raw tar, compressed == uncompressed so ratio is 1x; for gzipped tar,
             // BoundedDecompressReader continuously enforces real gzip ratio on the stream.
             budget.account_declared_entry(size, size, &clean_path)?;
@@ -122,12 +147,14 @@ fn extract_tar_stream<R: Read>(
         let raw_path = raw_path_cow
             .to_str()
             .ok_or_else(|| DocsError::ZipSlip("tar entry path is not valid UTF-8".to_owned()))?;
+        let size = entry.size();
+        let entry_type = entry.header().entry_type();
         let Some(clean_path) = validate_archive_entry_path(raw_path)? else {
+            validate_tar_root_dot_entry(entry_type, raw_path, size, &mut budget)?;
             continue;
         };
 
-        let kind = validate_tar_entry_type(entry.header().entry_type(), &clean_path)?;
-        let size = entry.size();
+        let kind = validate_tar_entry_type(entry_type, &clean_path)?;
 
         if clean_path == normalized_target {
             if kind == ArchiveEntryKind::Directory {
@@ -148,7 +175,7 @@ fn extract_tar_stream<R: Read>(
                 size: actual_size,
                 bytes: content,
             });
-        } else if kind == ArchiveEntryKind::File {
+        } else if kind == ArchiveEntryKind::File || size > 0 {
             budget.account_declared_entry(size, size, &clean_path)?;
         }
     }

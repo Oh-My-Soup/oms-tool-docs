@@ -125,7 +125,7 @@ impl DocumentFormat {
 
     /// Infer format from a file path extension (case-insensitive).
     pub fn from_extension(path: &str) -> Option<Self> {
-        let ext = path.rsplit('.').next()?;
+        let ext = std::path::Path::new(path).extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("pdf") {
             Some(Self::Pdf)
         } else if ext.eq_ignore_ascii_case("docx") {

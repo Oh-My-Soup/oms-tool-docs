@@ -171,26 +171,64 @@ fn escape_md_cell(raw: &str) -> String {
         .to_owned()
 }
 
+fn slice_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    (text.get(..cut).unwrap_or(""), true)
+}
+
 fn format_gfm_table(rows: &[Vec<String>], col_count: usize) -> String {
+    format_gfm_table_bounded(rows, col_count, usize::MAX).0
+}
+
+fn format_gfm_table_bounded(
+    rows: &[Vec<String>],
+    col_count: usize,
+    max_bytes: usize,
+) -> (String, bool) {
     if rows.is_empty() || col_count == 0 {
-        return String::new();
+        return (String::new(), false);
     }
-    let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
+    let mut out = String::new();
+    let mut truncated = false;
     for (row_idx, row) in rows.iter().enumerate() {
-        let mut padded = Vec::with_capacity(col_count);
-        for col_idx in 0..col_count {
-            let cell = row
-                .get(col_idx)
-                .map_or_else(String::new, |val| escape_md_cell(val));
-            padded.push(cell);
+        if out.len() > max_bytes {
+            truncated = true;
+            break;
         }
-        lines.push(format!("| {} |", padded.join(" | ")));
+        if row_idx > 0 {
+            out.push('\n');
+        }
+        out.push('|');
+        for col_idx in 0..col_count {
+            out.push(' ');
+            if let Some(val) = row.get(col_idx) {
+                let escaped = escape_md_cell(val);
+                out.push_str(&escaped);
+            }
+            out.push_str(" |");
+            if out.len() > max_bytes {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
         if row_idx == 0 {
+            out.push('\n');
             let sep = vec!["---"; col_count].join(" | ");
-            lines.push(format!("| {sep} |"));
+            out.push_str("| ");
+            out.push_str(&sep);
+            out.push_str(" |");
         }
     }
-    lines.join("\n")
+    (out, truncated)
 }
 
 // ============================================================================
@@ -349,15 +387,25 @@ pub(crate) fn extract_docx_document(
         .ok_or_else(|| DocsError::DocumentParse("invalid DOCX: missing <w:body>".to_owned()))?;
 
     let mut blocks = Vec::new();
+    let mut approx_bytes = 0_usize;
+    let mut early_truncated = false;
     for child in body.children().filter(Node::is_element) {
+        if approx_bytes > options.max_output_bytes {
+            early_truncated = true;
+            break;
+        }
         match child.tag_name().name() {
             "p" => {
                 if let Some(para_md) = docx_paragraph_markdown(child, &rels) {
+                    approx_bytes = approx_bytes.saturating_add(para_md.len()).saturating_add(2);
                     blocks.push(para_md);
                 }
             }
             "tbl" => {
                 if let Some(table_md) = docx_table_markdown(child, &rels) {
+                    approx_bytes = approx_bytes
+                        .saturating_add(table_md.len())
+                        .saturating_add(2);
                     blocks.push(table_md);
                 }
             }
@@ -366,12 +414,12 @@ pub(crate) fn extract_docx_document(
     }
 
     let joined = blocks.join("\n\n");
-    let (markdown, truncated) = truncate_utf8_bounded(joined, options.max_output_bytes);
+    let (markdown, cut) = truncate_utf8_bounded(joined, options.max_output_bytes);
     Ok(MarkitDocument {
         format: DocumentFormat::Docx,
         markdown,
         metadata,
-        truncated,
+        truncated: early_truncated || cut,
         pages_extracted: 1,
         total_pages: None,
     })
@@ -413,7 +461,37 @@ fn xlsx_shared_string_text(si_node: Node<'_, '_>) -> String {
     out
 }
 
-fn xlsx_cell_text(cell: Node<'_, '_>, shared_strings: &[String]) -> String {
+fn xlsx_shared_string_text_bounded(si_node: Node<'_, '_>, max_bytes: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut truncated = false;
+    for node in si_node.descendants() {
+        if node.is_element() && node.tag_name().name() == "t" {
+            if let Some(text) = node.text() {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining == 0 {
+                    if !text.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    continue;
+                }
+                let (prefix, cut) = slice_utf8_prefix(text, remaining);
+                out.push_str(prefix);
+                if cut {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+    (out, truncated)
+}
+
+fn xlsx_cell_text_bounded(
+    cell: Node<'_, '_>,
+    shared_strings: &[String],
+    max_bytes: usize,
+) -> (String, bool) {
     let cell_type = attr_local(cell, "t").unwrap_or("");
     let first_val = || {
         cell.children()
@@ -425,22 +503,34 @@ fn xlsx_cell_text(cell: Node<'_, '_>, shared_strings: &[String]) -> String {
     match cell_type {
         "s" => {
             let idx = first_val().trim().parse::<usize>().ok();
-            idx.and_then(|pos| shared_strings.get(pos))
-                .cloned()
-                .unwrap_or_default()
+            let raw = idx
+                .and_then(|pos| shared_strings.get(pos))
+                .map_or("", String::as_str);
+            let trimmed = raw.trim();
+            let (prefix, cut) = slice_utf8_prefix(trimmed, max_bytes);
+            (prefix.to_owned(), cut)
         }
         "inlineStr" => cell
             .children()
             .find(|child| child.is_element() && child.tag_name().name() == "is")
-            .map_or_else(String::new, xlsx_shared_string_text),
+            .map_or_else(
+                || (String::new(), false),
+                |inline| xlsx_shared_string_text_bounded(inline, max_bytes),
+            ),
         "b" => {
-            if first_val().trim() == "1" {
-                "TRUE".to_owned()
+            let label = if first_val().trim() == "1" {
+                "TRUE"
             } else {
-                "FALSE".to_owned()
-            }
+                "FALSE"
+            };
+            let (prefix, cut) = slice_utf8_prefix(label, max_bytes);
+            (prefix.to_owned(), cut)
         }
-        _ => first_val().to_owned(),
+        _ => {
+            let trimmed = first_val().trim();
+            let (prefix, cut) = slice_utf8_prefix(trimmed, max_bytes);
+            (prefix.to_owned(), cut)
+        }
     }
 }
 
@@ -476,11 +566,17 @@ pub(crate) fn extract_xlsx_document(
     let mut sections = Vec::new();
     let mut truncated = false;
     let mut sheets_rendered = 0_u32;
+    let mut rendered_bytes = 0_usize;
+    let output_budget = options.max_output_bytes;
 
     for sheet_node in workbook_doc
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "sheet")
     {
+        if rendered_bytes >= output_budget {
+            truncated = true;
+            break;
+        }
         if usize::try_from(sheets_rendered).unwrap_or(usize::MAX) >= MAX_XLSX_SHEETS {
             truncated = true;
             break;
@@ -505,6 +601,15 @@ pub(crate) fn extract_xlsx_document(
             continue;
         };
 
+        let header_overhead = sheet_name.len().saturating_add(7);
+        if rendered_bytes.saturating_add(header_overhead) > output_budget {
+            sections.push(format!("## {sheet_name}"));
+            sheets_rendered = sheets_rendered.saturating_add(1);
+            truncated = true;
+            break;
+        }
+
+        let mut sheet_approx_bytes = rendered_bytes.saturating_add(header_overhead);
         let mut table_rows: Vec<Vec<String>> = Vec::new();
         let mut max_cols = 0_usize;
 
@@ -512,43 +617,82 @@ pub(crate) fn extract_xlsx_document(
             .children()
             .filter(|node| node.is_element() && node.tag_name().name() == "row")
         {
-            if table_rows.len() >= MAX_XLSX_ROWS_PER_SHEET {
+            if table_rows.len() >= MAX_XLSX_ROWS_PER_SHEET || sheet_approx_bytes > output_budget {
                 truncated = true;
                 break;
             }
             let mut row_vals: Vec<String> = Vec::new();
+            let mut row_budget_hit = false;
             for cell_node in row_node
                 .children()
                 .filter(|node| node.is_element() && node.tag_name().name() == "c")
             {
-                let value = xlsx_cell_text(cell_node, &shared_strings);
-                if let Some(col_idx) = attr_local(cell_node, "r").and_then(parse_xlsx_col_index) {
+                let col_slot = attr_local(cell_node, "r").and_then(parse_xlsx_col_index);
+                if let Some(col_idx) = col_slot {
                     if col_idx >= MAX_XLSX_COLS_PER_SHEET {
                         truncated = true;
                         continue;
                     }
+                } else if row_vals.len() >= MAX_XLSX_COLS_PER_SHEET {
+                    truncated = true;
+                    continue;
+                }
+
+                let remaining = output_budget
+                    .saturating_sub(sheet_approx_bytes)
+                    .saturating_add(1);
+                let (value, cell_cut) =
+                    xlsx_cell_text_bounded(cell_node, &shared_strings, remaining);
+                let cell_cost = value.len().saturating_add(3);
+                if let Some(col_idx) = col_slot {
                     if row_vals.len() <= col_idx {
+                        let added_empty = col_idx.saturating_sub(row_vals.len());
+                        sheet_approx_bytes =
+                            sheet_approx_bytes.saturating_add(added_empty.saturating_mul(3));
                         row_vals.resize(col_idx.saturating_add(1), String::new());
                     }
                     if let Some(slot) = row_vals.get_mut(col_idx) {
                         *slot = value;
                     }
-                } else if row_vals.len() < MAX_XLSX_COLS_PER_SHEET {
-                    row_vals.push(value);
                 } else {
+                    row_vals.push(value);
+                }
+                sheet_approx_bytes = sheet_approx_bytes.saturating_add(cell_cost);
+                if cell_cut || sheet_approx_bytes > output_budget {
                     truncated = true;
+                    row_budget_hit = true;
+                    break;
                 }
             }
             if row_vals.iter().all(|cell| cell.trim().is_empty()) {
+                if row_budget_hit {
+                    break;
+                }
                 continue;
             }
             max_cols = max_cols.max(row_vals.len());
+            if table_rows.is_empty() {
+                sheet_approx_bytes = sheet_approx_bytes.saturating_add(max_cols.saturating_mul(6));
+            }
             table_rows.push(row_vals);
+            if row_budget_hit {
+                break;
+            }
         }
 
         if !table_rows.is_empty() && max_cols > 0 {
-            let table_md = format_gfm_table(&table_rows, max_cols);
-            sections.push(format!("## {sheet_name}\n\n{table_md}"));
+            let remaining_for_sheet = output_budget
+                .saturating_sub(rendered_bytes)
+                .saturating_sub(header_overhead)
+                .saturating_add(1);
+            let (table_md, table_cut) =
+                format_gfm_table_bounded(&table_rows, max_cols, remaining_for_sheet);
+            truncated |= table_cut;
+            let section = format!("## {sheet_name}\n\n{table_md}");
+            rendered_bytes = rendered_bytes
+                .saturating_add(section.len())
+                .saturating_add(2);
+            sections.push(section);
             sheets_rendered = sheets_rendered.saturating_add(1);
         }
     }
@@ -682,8 +826,13 @@ pub(crate) fn extract_pptx_document(
     let mut sections = Vec::new();
     let mut truncated = slide_paths.len() > MAX_PPTX_SLIDES;
     let mut slides_extracted = 0_u32;
+    let mut rendered_bytes = 0_usize;
 
     for (slide_idx, slide_path) in slide_paths.iter().take(MAX_PPTX_SLIDES).enumerate() {
+        if rendered_bytes > options.max_output_bytes {
+            truncated = true;
+            break;
+        }
         let Some(slide_xml) = read_xml_text_part(&mut archive, slide_path, &mut budget)? else {
             continue;
         };
@@ -758,7 +907,11 @@ pub(crate) fn extract_pptx_document(
             }
         }
 
-        sections.push(slide_lines.join("\n"));
+        let slide_section = slide_lines.join("\n");
+        rendered_bytes = rendered_bytes
+            .saturating_add(slide_section.len())
+            .saturating_add(2);
+        sections.push(slide_section);
         slides_extracted = slides_extracted.saturating_add(1);
     }
 

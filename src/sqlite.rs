@@ -15,6 +15,7 @@ pub(crate) mod policy;
 pub(crate) mod render;
 
 use std::{
+    collections::BTreeSet,
     io::Cursor,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -34,18 +35,21 @@ use serde_json::{Map, Value};
 pub use self::policy::validate_readonly_sql;
 use self::{
     policy::{quote_sqlite_ident, readonly_authorizer},
-    render::{render_rows_as_json, render_rows_as_table, render_table_list, sqlite_value_to_json},
+    render::{
+        render_rows_as_json, render_rows_as_table, render_table_list, sqlite_value_to_json_bounded,
+    },
 };
 use crate::{
     bounds::{
         DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SQLITE_ROWS,
         DEFAULT_SQLITE_TIMEOUT, HARD_MAX_INPUT_BYTES, HARD_MAX_OUTPUT_BYTES, HARD_MAX_SQLITE_ROWS,
-        clamp_byte_limit,
+        clamp_byte_limit, truncate_utf8_bounded,
     },
     error::DocsError,
     io_bridge::{
-        authorize_read_invocation, default_fs_read_capabilities, default_workspace_read_footprint,
-        read_file_bounded, resolve_confined_file_path, resolve_root_handle,
+        default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
+        resolve_authorized_read_budget, resolve_confined_file_path, resolve_root_handle,
+        run_blocking, validate_workspace_root_handle,
     },
 };
 
@@ -66,6 +70,9 @@ pub const SQLITE_MAX_EXPR_DEPTH: i32 = 64;
 
 /// Maximum compound SELECT terms (`SQLITE_LIMIT_COMPOUND_SELECT`).
 pub const SQLITE_MAX_COMPOUND_SELECT: i32 = 16;
+
+/// Maximum columns permitted in a SQLite table or SELECT result (`SQLITE_LIMIT_COLUMN`).
+pub const SQLITE_MAX_COLUMNS: i32 = 256;
 
 /// Maximum tables returned by table listing (`CS-37`).
 const MAX_LISTED_TABLES: usize = 500;
@@ -160,9 +167,27 @@ impl SqliteInspector {
         relative_path: &RelativeResourcePath,
         limits: SqliteLimits,
     ) -> Result<Self, DocsError> {
+        Self::open_confined_with_max_file_bytes(workspace_root, relative_path, limits, None)
+    }
+
+    pub(crate) fn open_confined_with_max_file_bytes(
+        workspace_root: &Path,
+        relative_path: &RelativeResourcePath,
+        limits: SqliteLimits,
+        grant_max_file_bytes: Option<u64>,
+    ) -> Result<Self, DocsError> {
         let confined = ConfinedRoot::open(workspace_root)?;
         let header =
             confined.read_file_bounded(relative_path.as_str(), SQLITE_HEADER_MAGIC.len())?;
+        if let Some(limit) = grant_max_file_bytes {
+            if header.total_size_bytes > limit {
+                return Err(DocsError::CapabilityDenied(format!(
+                    "SQLite file `{}` ({} bytes) exceeds granted fs_read max_read_bytes limit ({limit} bytes)",
+                    relative_path.as_str(),
+                    header.total_size_bytes
+                )));
+            }
+        }
         if !looks_like_sqlite_header(&header.bytes) {
             return Err(DocsError::UnsupportedFormat(format!(
                 "file `{}` is not a valid SQLite 3 database",
@@ -200,6 +225,7 @@ impl SqliteInspector {
             })?;
         let _prev_len = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES);
         let _prev_sql = conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES);
+        let _prev_col = conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, SQLITE_MAX_COLUMNS);
         let _prev_expr = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH);
         let _prev_comp = conn.set_limit(
             Limit::SQLITE_LIMIT_COMPOUND_SELECT,
@@ -417,7 +443,8 @@ impl SqliteInspector {
             ));
         }
 
-        let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+        let raw_columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+        let columns = disambiguate_column_names(raw_columns);
         let mut rows_iter = stmt
             .query([])
             .map_err(|err| Self::map_step_error(&err, cancel, deadline))?;
@@ -430,26 +457,40 @@ impl SqliteInspector {
             .next()
             .map_err(|err| Self::map_step_error(&err, cancel, deadline))?
         {
-            if results.len() >= row_limit {
+            if results.len() >= row_limit || approx_bytes >= self.limits.max_result_bytes {
                 truncated = true;
                 break;
             }
             let mut obj = Map::with_capacity(columns.len());
+            let mut row_exceeded_budget = false;
             for (col_idx, col_name) in columns.iter().enumerate() {
+                let remaining = self.limits.max_result_bytes.saturating_sub(approx_bytes);
+                if remaining == 0 {
+                    row_exceeded_budget = true;
+                    break;
+                }
                 let raw_val = row
                     .get_ref(col_idx)
                     .map_err(|err| Self::map_step_error(&err, cancel, deadline))?;
-                let json_val = sqlite_value_to_json(raw_val);
-                approx_bytes = approx_bytes
-                    .saturating_add(col_name.len())
+                let (json_val, cell_cut) = sqlite_value_to_json_bounded(raw_val, remaining);
+                let cell_bytes = col_name
+                    .len()
                     .saturating_add(estimate_json_value_bytes(&json_val));
+                approx_bytes = approx_bytes.saturating_add(cell_bytes);
                 obj.insert(col_name.clone(), json_val);
+                if cell_cut || approx_bytes > self.limits.max_result_bytes {
+                    row_exceeded_budget = true;
+                    break;
+                }
             }
-            results.push(obj);
-            if approx_bytes >= self.limits.max_result_bytes {
+            if row_exceeded_budget {
                 truncated = true;
+                if results.is_empty() && !obj.is_empty() {
+                    results.push(obj);
+                }
                 break;
             }
+            results.push(obj);
         }
         drop(rows_iter);
         drop(stmt);
@@ -460,6 +501,32 @@ impl SqliteInspector {
             truncated,
         })
     }
+}
+
+fn disambiguate_column_names(raw_names: Vec<String>) -> Vec<String> {
+    let mut reserved: BTreeSet<String> = raw_names.iter().cloned().collect();
+    let mut assigned: BTreeSet<String> = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(raw_names.len());
+
+    for name in raw_names {
+        if assigned.insert(name.clone()) {
+            resolved.push(name);
+            continue;
+        }
+        let mut suffix = 2_usize;
+        loop {
+            let candidate = format!("{name}_{suffix}");
+            if !reserved.contains(&candidate) && !assigned.contains(&candidate) {
+                reserved.insert(candidate.clone());
+                assigned.insert(candidate.clone());
+                resolved.push(candidate);
+                break;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    resolved
 }
 
 fn estimate_json_value_bytes(val: &Value) -> usize {
@@ -610,19 +677,58 @@ impl Tool for ReadSqliteTool {
             }
         };
 
+        if ctx.cancel.is_cancelled() {
+            return Err(DocsError::Cancelled("SQLite tool call cancelled".to_owned()).into());
+        }
+
+        let action_plan = match action {
+            "tables" => SqliteActionPlan::Tables,
+            "schema" => {
+                let table = input.table.ok_or_else(|| {
+                    SdkError::InvalidArgument(
+                        "read_sqlite action=\"schema\" requires `table`".to_owned(),
+                    )
+                })?;
+                SqliteActionPlan::Schema {
+                    table,
+                    sample_limit: input.limit.unwrap_or(DEFAULT_SCHEMA_SAMPLE_ROWS),
+                }
+            }
+            "query" => {
+                let sql = input.sql.ok_or_else(|| {
+                    SdkError::InvalidArgument(
+                        "read_sqlite action=\"query\" requires `sql`".to_owned(),
+                    )
+                })?;
+                SqliteActionPlan::Query {
+                    sql,
+                    limit: input.limit,
+                }
+            }
+            _ => {
+                return Err(SdkError::InvalidArgument(
+                    "invalid read_sqlite action".to_owned(),
+                ));
+            }
+        };
+
         let limits = SqliteLimits {
             max_result_bytes: max_output,
             ..self.config.limits
         };
 
-        let mut inspector = if let Some(ref workspace_root) = self.config.workspace_root {
-            authorize_read_invocation(
+        let source = if let Some(ref workspace_root) = self.config.workspace_root {
+            validate_workspace_root_handle(&root_handle)?;
+            let budget = resolve_authorized_read_budget(
                 &invocation,
                 &root_handle,
                 &relative_path,
-                u64::try_from(self.config.max_input_bytes).unwrap_or(u64::MAX),
+                self.config.max_input_bytes,
             )?;
-            SqliteInspector::open_confined(workspace_root, &relative_path, limits)?
+            SqliteSource::Confined {
+                workspace_root: workspace_root.clone(),
+                grant_max_file_bytes: budget.grant_limit_bytes,
+            }
         } else {
             let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
             let file_bytes = read_file_bounded(
@@ -635,108 +741,164 @@ impl Tool for ReadSqliteTool {
                 true,
             )
             .await?;
-            SqliteInspector::from_bytes_readonly(&file_bytes.bytes, limits)?
+            SqliteSource::InMemory(file_bytes.bytes)
         };
 
-        let outcome = match action {
-            "tables" => {
-                let tables = inspector.list_tables(&ctx.cancel)?;
-                let text = match output_format {
-                    SqliteOutputFormat::Table => render_table_list(&tables),
-                    SqliteOutputFormat::Json => {
-                        serde_json::to_string_pretty(&tables).unwrap_or_else(|_| "[]".to_owned())
-                    }
-                };
-                Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
-                    details_json: serde_json::json!({
-                        "path": relative_path.as_str(),
-                        "action": "tables",
-                        "table_count": tables.len(),
-                        "tables": tables,
-                    }),
-                    is_error: false,
-                    artifacts: Vec::new(),
-                })
+        let cancel_for_worker = ctx.cancel.clone();
+        let path_for_worker = relative_path.clone();
+
+        let output = run_blocking(&ctx.cancel, move || {
+            if cancel_for_worker.is_cancelled() {
+                return Err(DocsError::Cancelled("SQLite query cancelled".to_owned()));
             }
-            "schema" => {
-                let table = input.table.as_deref().ok_or_else(|| {
-                    SdkError::InvalidArgument(
-                        "read_sqlite action=\"schema\" requires `table`".to_owned(),
-                    )
-                })?;
-                let sample_limit = input.limit.unwrap_or(DEFAULT_SCHEMA_SAMPLE_ROWS);
-                let schema = inspector.inspect_table_schema(table, sample_limit, &ctx.cancel)?;
-                let (text, truncated) = match output_format {
-                    SqliteOutputFormat::Table => {
-                        let (table_md, cut) = render_rows_as_table(
+            let mut inspector = match source {
+                SqliteSource::Confined {
+                    workspace_root,
+                    grant_max_file_bytes,
+                } => SqliteInspector::open_confined_with_max_file_bytes(
+                    &workspace_root,
+                    &path_for_worker,
+                    limits,
+                    grant_max_file_bytes,
+                )?,
+                SqliteSource::InMemory(bytes) => {
+                    SqliteInspector::from_bytes_readonly(&bytes, limits)?
+                }
+            };
+
+            let outcome = execute_sqlite_action(
+                &mut inspector,
+                action_plan,
+                &path_for_worker,
+                output_format,
+                max_output,
+                &cancel_for_worker,
+            );
+
+            // Explicitly drop the SQLite connection before returning (Windows tempdir safety).
+            drop(inspector);
+            outcome
+        })
+        .await?;
+
+        Ok(output)
+    }
+}
+
+enum SqliteSource {
+    Confined {
+        workspace_root: PathBuf,
+        grant_max_file_bytes: Option<u64>,
+    },
+    InMemory(Vec<u8>),
+}
+
+enum SqliteActionPlan {
+    Tables,
+    Schema { table: String, sample_limit: usize },
+    Query { sql: String, limit: Option<usize> },
+}
+
+fn execute_sqlite_action(
+    inspector: &mut SqliteInspector,
+    plan: SqliteActionPlan,
+    relative_path: &RelativeResourcePath,
+    output_format: SqliteOutputFormat,
+    max_output: usize,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, DocsError> {
+    match plan {
+        SqliteActionPlan::Tables => {
+            let tables = inspector.list_tables(cancel)?;
+            let raw_text = match output_format {
+                SqliteOutputFormat::Table => render_table_list(&tables),
+                SqliteOutputFormat::Json => {
+                    serde_json::to_string_pretty(&tables).unwrap_or_else(|_| "[]".to_owned())
+                }
+            };
+            let (text, truncated) = truncate_utf8_bounded(raw_text, max_output);
+            Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text { text }],
+                details_json: serde_json::json!({
+                    "path": relative_path.as_str(),
+                    "action": "tables",
+                    "table_count": tables.len(),
+                    "tables": tables,
+                    "truncated": truncated,
+                }),
+                is_error: false,
+                artifacts: Vec::new(),
+            })
+        }
+        SqliteActionPlan::Schema {
+            table,
+            sample_limit,
+        } => {
+            let schema = inspector.inspect_table_schema(&table, sample_limit, cancel)?;
+            let (text, truncated) = match output_format {
+                SqliteOutputFormat::Table => {
+                    let prefix = format!("{}\n\nSample rows:\n", schema.create_sql);
+                    let remaining_for_table = max_output.saturating_sub(prefix.len());
+                    if remaining_for_table == 0 {
+                        let (bounded_prefix, prefix_cut) =
+                            truncate_utf8_bounded(prefix, max_output);
+                        (bounded_prefix, prefix_cut || !schema.columns.is_empty())
+                    } else {
+                        let (table_md, table_cut) = render_rows_as_table(
                             &schema.columns,
                             &schema.sample_rows,
                             false,
-                            max_output,
+                            remaining_for_table,
                         );
-                        (
-                            format!("{}\n\nSample rows:\n{table_md}", schema.create_sql),
-                            cut,
-                        )
+                        let combined = format!("{prefix}{table_md}");
+                        let (bounded, final_cut) = truncate_utf8_bounded(combined, max_output);
+                        (bounded, table_cut || final_cut)
                     }
-                    SqliteOutputFormat::Json => {
-                        let json_str = serde_json::to_string_pretty(&schema)
-                            .unwrap_or_else(|_| "{}".to_owned());
-                        crate::bounds::truncate_utf8_bounded(json_str, max_output)
-                    }
-                };
-                Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
-                    details_json: serde_json::json!({
-                        "path": relative_path.as_str(),
-                        "action": "schema",
-                        "table": schema.table,
-                        "columns": schema.columns,
-                        "sample_row_count": schema.sample_rows.len(),
-                        "truncated": truncated,
-                    }),
-                    is_error: false,
-                    artifacts: Vec::new(),
-                })
-            }
-            "query" => {
-                let sql = input.sql.as_deref().ok_or_else(|| {
-                    SdkError::InvalidArgument(
-                        "read_sqlite action=\"query\" requires `sql`".to_owned(),
-                    )
-                })?;
-                let result = inspector.execute_readonly_query(sql, input.limit, &ctx.cancel)?;
-                let (text, text_cut) = match output_format {
-                    SqliteOutputFormat::Table => render_rows_as_table(
-                        &result.columns,
-                        &result.rows,
-                        result.truncated,
-                        max_output,
-                    ),
-                    SqliteOutputFormat::Json => render_rows_as_json(&result.rows, max_output),
-                };
-                Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
-                    details_json: serde_json::json!({
-                        "path": relative_path.as_str(),
-                        "action": "query",
-                        "columns": result.columns,
-                        "row_count": result.rows.len(),
-                        "truncated": result.truncated || text_cut,
-                        "format": output_format,
-                    }),
-                    is_error: false,
-                    artifacts: Vec::new(),
-                })
-            }
-            _ => Err(SdkError::InvalidArgument(
-                "invalid read_sqlite action".to_owned(),
-            )),
-        };
-
-        // Explicitly drop the SQLite connection before returning (Windows tempdir cleanup safety).
-        drop(inspector);
-        outcome
+                }
+                SqliteOutputFormat::Json => {
+                    let json_str =
+                        serde_json::to_string_pretty(&schema).unwrap_or_else(|_| "{}".to_owned());
+                    truncate_utf8_bounded(json_str, max_output)
+                }
+            };
+            Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text { text }],
+                details_json: serde_json::json!({
+                    "path": relative_path.as_str(),
+                    "action": "schema",
+                    "table": schema.table,
+                    "columns": schema.columns,
+                    "sample_row_count": schema.sample_rows.len(),
+                    "truncated": truncated,
+                }),
+                is_error: false,
+                artifacts: Vec::new(),
+            })
+        }
+        SqliteActionPlan::Query { sql, limit } => {
+            let result = inspector.execute_readonly_query(&sql, limit, cancel)?;
+            let (text, text_cut) = match output_format {
+                SqliteOutputFormat::Table => render_rows_as_table(
+                    &result.columns,
+                    &result.rows,
+                    result.truncated,
+                    max_output,
+                ),
+                SqliteOutputFormat::Json => render_rows_as_json(&result.rows, max_output),
+            };
+            Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text { text }],
+                details_json: serde_json::json!({
+                    "path": relative_path.as_str(),
+                    "action": "query",
+                    "columns": result.columns,
+                    "row_count": result.rows.len(),
+                    "truncated": result.truncated || text_cut,
+                    "format": output_format,
+                }),
+                is_error: false,
+                artifacts: Vec::new(),
+            })
+        }
     }
 }

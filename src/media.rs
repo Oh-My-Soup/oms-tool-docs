@@ -24,7 +24,7 @@ use crate::{
     error::DocsError,
     io_bridge::{
         default_fs_read_capabilities, default_workspace_read_footprint, read_file_window,
-        resolve_root_handle,
+        resolve_root_handle, run_blocking,
     },
 };
 
@@ -340,13 +340,24 @@ impl Tool for ReadMediaMetaTool {
         .await?;
 
         let metadata = if mp4::looks_like_mp4(&head.bytes) {
-            let (mut meta, has_moov) = mp4::parse_mp4_metadata(&head.bytes, head.total_size)?;
-            if !has_moov && head.truncated {
-                let tail_offset = mp4::locate_remote_moov_offset(&head.bytes, head.total_size)
-                    .unwrap_or_else(|| {
-                        head.total_size
-                            .saturating_sub(u64::try_from(window_bytes).unwrap_or(u64::MAX))
-                    });
+            let head_total = head.total_size;
+            let head_truncated = head.truncated;
+            let head_bytes = head.bytes;
+            let (mut meta, has_moov, remote_offset) = run_blocking(&ctx.cancel, move || {
+                let (parsed, found_moov) = mp4::parse_mp4_metadata(&head_bytes, head_total)?;
+                let remote = if !found_moov && head_truncated {
+                    mp4::locate_remote_moov_offset(&head_bytes, head_total)
+                } else {
+                    None
+                };
+                Ok((parsed, found_moov, remote))
+            })
+            .await?;
+
+            if !has_moov && head_truncated {
+                let tail_offset = remote_offset.unwrap_or_else(|| {
+                    head_total.saturating_sub(u64::try_from(window_bytes).unwrap_or(u64::MAX))
+                });
                 let tail = read_file_window(
                     self.config.workspace_root.as_deref(),
                     &invocation,
@@ -357,7 +368,11 @@ impl Tool for ReadMediaMetaTool {
                     window_bytes,
                 )
                 .await?;
-                let (tail_meta, _) = mp4::parse_mp4_metadata(&tail.bytes, head.total_size)?;
+                let tail_bytes = tail.bytes;
+                let (tail_meta, _) = run_blocking(&ctx.cancel, move || {
+                    mp4::parse_mp4_metadata(&tail_bytes, head_total)
+                })
+                .await?;
                 if meta.duration_seconds.is_none() {
                     meta.duration_seconds = tail_meta.duration_seconds;
                 }
@@ -370,7 +385,12 @@ impl Tool for ReadMediaMetaTool {
             }
             meta
         } else {
-            MediaMetaInspector::inspect_bytes(&head.bytes, Some(head.total_size))?
+            let head_bytes = head.bytes;
+            let head_total = head.total_size;
+            run_blocking(&ctx.cancel, move || {
+                MediaMetaInspector::inspect_bytes(&head_bytes, Some(head_total))
+            })
+            .await?
         };
 
         let text = metadata.format_summary();

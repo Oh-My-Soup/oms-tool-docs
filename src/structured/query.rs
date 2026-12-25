@@ -290,10 +290,13 @@ impl<'tok> Parser<'tok> {
 
     fn parse_pipe(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let mut left = self.parse_comma(depth.saturating_add(1))?;
+        let mut cur_depth = depth;
+        let mut left = self.parse_comma(cur_depth)?;
         while matches!(self.peek(), Some(Token::Pipe)) {
             self.bump();
-            let right = self.parse_comma(depth.saturating_add(1))?;
+            cur_depth = cur_depth.saturating_add(1);
+            check_depth(cur_depth)?;
+            let right = self.parse_comma(cur_depth)?;
             left = Expr::Pipe(Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -301,24 +304,29 @@ impl<'tok> Parser<'tok> {
 
     fn parse_comma(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let first = self.parse_or(depth.saturating_add(1))?;
+        let first = self.parse_or(depth)?;
         if !matches!(self.peek(), Some(Token::Comma)) {
             return Ok(first);
         }
+        let next_depth = depth.saturating_add(1);
+        check_depth(next_depth)?;
         let mut items = vec![first];
         while matches!(self.peek(), Some(Token::Comma)) {
             self.bump();
-            items.push(self.parse_or(depth.saturating_add(1))?);
+            items.push(self.parse_or(next_depth)?);
         }
         Ok(Expr::Comma(items))
     }
 
     fn parse_or(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let mut left = self.parse_and(depth.saturating_add(1))?;
+        let mut cur_depth = depth;
+        let mut left = self.parse_and(cur_depth)?;
         while matches!(self.peek(), Some(Token::Ident(name)) if name == "or") {
             self.bump();
-            let right = self.parse_and(depth.saturating_add(1))?;
+            cur_depth = cur_depth.saturating_add(1);
+            check_depth(cur_depth)?;
+            let right = self.parse_and(cur_depth)?;
             left = Expr::Or(Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -326,10 +334,13 @@ impl<'tok> Parser<'tok> {
 
     fn parse_and(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let mut left = self.parse_compare(depth.saturating_add(1))?;
+        let mut cur_depth = depth;
+        let mut left = self.parse_compare(cur_depth)?;
         while matches!(self.peek(), Some(Token::Ident(name)) if name == "and") {
             self.bump();
-            let right = self.parse_compare(depth.saturating_add(1))?;
+            cur_depth = cur_depth.saturating_add(1);
+            check_depth(cur_depth)?;
+            let right = self.parse_compare(cur_depth)?;
             left = Expr::And(Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -337,7 +348,7 @@ impl<'tok> Parser<'tok> {
 
     fn parse_compare(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let left = self.parse_postfix(depth.saturating_add(1))?;
+        let left = self.parse_postfix(depth)?;
         let op = match self.peek() {
             Some(Token::Eq) => Some(CmpOp::Eq),
             Some(Token::Ne) => Some(CmpOp::Ne),
@@ -349,7 +360,9 @@ impl<'tok> Parser<'tok> {
         };
         if let Some(cmp) = op {
             self.bump();
-            let right = self.parse_postfix(depth.saturating_add(1))?;
+            let next_depth = depth.saturating_add(1);
+            check_depth(next_depth)?;
+            let right = self.parse_postfix(next_depth)?;
             Ok(Expr::Compare(Box::new(left), cmp, Box::new(right)))
         } else {
             Ok(left)
@@ -358,12 +371,15 @@ impl<'tok> Parser<'tok> {
 
     fn parse_postfix(&mut self, depth: usize) -> Result<Expr, DocsError> {
         check_depth(depth)?;
-        let mut expr = self.parse_primary(depth.saturating_add(1))?;
+        let mut cur_depth = depth;
+        let mut expr = self.parse_primary(cur_depth)?;
 
         loop {
             match self.peek() {
                 Some(Token::Dot) => {
                     self.bump();
+                    cur_depth = cur_depth.saturating_add(1);
+                    check_depth(cur_depth)?;
                     match self.bump() {
                         Some(Token::Ident(name) | Token::Str(name)) => {
                             expr = Expr::Postfix(Box::new(expr), Postfix::Field(name.clone()));
@@ -377,11 +393,15 @@ impl<'tok> Parser<'tok> {
                 }
                 Some(Token::LBracket) => {
                     self.bump();
-                    let postfix = self.parse_bracket_postfix(depth.saturating_add(1))?;
+                    cur_depth = cur_depth.saturating_add(1);
+                    check_depth(cur_depth)?;
+                    let postfix = self.parse_bracket_postfix(cur_depth)?;
                     expr = Expr::Postfix(Box::new(expr), postfix);
                 }
                 Some(Token::Question) => {
                     self.bump();
+                    cur_depth = cur_depth.saturating_add(1);
+                    check_depth(cur_depth)?;
                     expr = Expr::Postfix(Box::new(expr), Postfix::Optional);
                 }
                 _ => break,

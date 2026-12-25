@@ -241,6 +241,40 @@ fn build_synthetic_webm() -> Vec<u8> {
     [ebml_hdr, segment].concat()
 }
 
+fn build_synthetic_webm_with_segment_vint(segment_size_vint: &[u8], trailer: &[u8]) -> Vec<u8> {
+    let doctype = ebml_elem(&[0x42, 0x82], b"webm");
+    let ebml_hdr = ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &doctype);
+
+    let ts_scale = ebml_elem(&[0x2a, 0xd7, 0xb1], &1_000_000_u32.to_be_bytes());
+    let duration = ebml_elem(&[0x44, 0x89], &12_500.0_f64.to_be_bytes());
+    let info = ebml_elem(&[0x15, 0x49, 0xa9, 0x66], &[ts_scale, duration].concat());
+
+    let video_dims = [
+        ebml_elem(&[0xb0], &1280_u16.to_be_bytes()),
+        ebml_elem(&[0xba], &720_u16.to_be_bytes()),
+    ]
+    .concat();
+    let v_track = ebml_elem(
+        &[0xae],
+        &[
+            ebml_elem(&[0x83], &[1]),
+            ebml_elem(&[0x86], b"V_VP9"),
+            ebml_elem(&[0xe0], &video_dims),
+        ]
+        .concat(),
+    );
+    let tracks = ebml_elem(&[0x16, 0x54, 0xae, 0x6b], &v_track);
+    let cluster = ebml_elem(&[0x1f, 0x43, 0xb6, 0x75], &[0x00]);
+    let segment_body = [info, tracks, cluster].concat();
+
+    let mut out = ebml_hdr;
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    out.extend_from_slice(segment_size_vint);
+    out.extend_from_slice(&segment_body);
+    out.extend_from_slice(trailer);
+    out
+}
+
 #[test]
 fn mp4_header_extracts_brand_duration_video_dimensions_fps_and_audio_codec() {
     let mp4_bytes = build_synthetic_mp4(0);
@@ -306,6 +340,43 @@ fn webm_ebml_header_extracts_doctype_duration_video_and_audio_tracks() {
     assert_eq!(meta.audio_streams[0].codec.as_deref(), Some("A_OPUS"));
     assert_eq!(meta.audio_streams[0].sample_rate_hz, Some(48_000));
     assert_eq!(meta.audio_streams[0].channels, Some(2));
+}
+
+#[test]
+fn webm_ebml_unknown_size_eight_byte_segment_parses_without_shift_overflow() {
+    // Standard Matroska/WebM unknown-size 8-byte Segment VINT: `0x01 0xFF*7`.
+    let unknown_vint = [0x01_u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let webm_bytes = build_synthetic_webm_with_segment_vint(&unknown_vint, &[]);
+
+    let meta = MediaMetaInspector::inspect_bytes(&webm_bytes, None).unwrap();
+    assert_eq!(meta.container, MediaContainerKind::Webm);
+    assert_eq!(meta.duration_seconds, Some(12.5));
+    assert_eq!(meta.video_streams.len(), 1);
+    assert_eq!(meta.video_streams[0].codec.as_deref(), Some("V_VP9"));
+    assert_eq!(meta.video_streams[0].width, Some(1280));
+    assert_eq!(meta.video_streams[0].height, Some(720));
+}
+
+#[test]
+fn webm_ebml_explicit_eight_byte_vint_segment_size_decodes_exact_length() {
+    // Build once with placeholder size to compute exact segment body length, then encode as
+    // explicit 8-byte VINT (`0x01 ...`) followed by trailing bytes outside the Segment.
+    let probe = build_synthetic_webm_with_segment_vint(&[0x01, 0, 0, 0, 0, 0, 0, 0], &[]);
+    let segment_header_pos = probe
+        .windows(4)
+        .position(|window| window == [0x18, 0x53, 0x80, 0x67])
+        .unwrap();
+    let body_len = u64::try_from(probe.len() - (segment_header_pos + 12)).unwrap();
+    let mut exact_vint = body_len.to_be_bytes();
+    exact_vint[0] = 0x01;
+
+    let webm_bytes = build_synthetic_webm_with_segment_vint(&exact_vint, b"TRAILING_AFTER_SEG");
+    let meta = MediaMetaInspector::inspect_bytes(&webm_bytes, None).unwrap();
+    assert_eq!(meta.container, MediaContainerKind::Webm);
+    assert_eq!(meta.duration_seconds, Some(12.5));
+    assert_eq!(meta.video_streams.len(), 1);
+    assert_eq!(meta.video_streams[0].width, Some(1280));
+    assert_eq!(meta.video_streams[0].height, Some(720));
 }
 
 #[test]

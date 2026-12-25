@@ -305,4 +305,90 @@ fn query_engine_enforces_syntax_and_complexity_bounds() {
         QueryExpr::parse(&deeply_nested),
         Err(DocsError::QuerySyntax(_))
     ));
+    let deeply_piped = format!(".{}", " | .".repeat(35));
+    assert!(matches!(
+        QueryExpr::parse(&deeply_piped),
+        Err(DocsError::QuerySyntax(_))
+    ));
+}
+
+#[test]
+fn query_engine_blocks_exponential_node_and_string_oom_amplification() {
+    let empty_obj = json!({});
+
+    // 30 chained pipes exceed parser AST depth.
+    let deep_array_pipe = format!("[0,1]{}", " | [.,.]".repeat(30));
+    assert!(matches!(
+        QueryExpr::parse(&deep_array_pipe),
+        Err(DocsError::QuerySyntax(_))
+    ));
+
+    // 20 chained array-doubling pipes fit within AST depth but hit EvalBudget node cap.
+    let node_bomb = format!("[0,1]{}", " | [.,.]".repeat(20));
+    let node_expr = QueryExpr::parse(&node_bomb).unwrap();
+    let node_err = node_expr.eval(&empty_obj).unwrap_err();
+    assert!(
+        matches!(node_err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for array node bomb, got {node_err}"
+    );
+
+    // Exponential string concatenation bomb (`10^10` bytes in 20 pipes) hits EvalBudget byte cap.
+    let str_bomb = format!("\"a\"{}", " | [.,.,.,.,.,.,.,.,.,.] | add".repeat(10));
+    let str_expr = QueryExpr::parse(&str_bomb).unwrap();
+    let str_err = str_expr.eval(&empty_obj).unwrap_err();
+    assert!(
+        matches!(str_err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for string add bomb, got {str_err}"
+    );
+
+    // Object constructor exponential duplication bomb hits EvalBudget node cap.
+    let obj_bomb = format!("{{}}{}", " | {a: ., b: .}".repeat(20));
+    let obj_expr = QueryExpr::parse(&obj_bomb).unwrap();
+    let obj_err = obj_expr.eval(&empty_obj).unwrap_err();
+    assert!(
+        matches!(obj_err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for object duplication bomb, got {obj_err}"
+    );
+
+    // Flat array concatenation bomb via `add` hits EvalBudget node cap.
+    let flat_arr_bomb = format!("[0,1]{}", " | [.,.,.,.,.] | add".repeat(12));
+    let flat_arr_expr = QueryExpr::parse(&flat_arr_bomb).unwrap();
+    let flat_arr_err = flat_arr_expr.eval(&empty_obj).unwrap_err();
+    assert!(
+        matches!(flat_arr_err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for array add bomb, got {flat_arr_err}"
+    );
+}
+
+#[test]
+fn optional_postfix_suppresses_query_eval_errors_but_never_swallows_limit_exceeded() {
+    let empty_obj = json!({});
+
+    // Regular evaluation type mismatch is suppressed by `?`.
+    let suppressed = QueryExpr::parse("(1 | .missing)?")
+        .unwrap()
+        .eval(&empty_obj)
+        .unwrap();
+    assert_eq!(suppressed, Vec::<serde_json::Value>::new());
+
+    // `LimitExceeded` must fail closed and never be swallowed by `?`.
+    let wrapped_str_bomb = format!("(\"a\"{})?", " | [.,.,.,.,.,.,.,.,.,.] | add".repeat(10));
+    let str_err = QueryExpr::parse(&wrapped_str_bomb)
+        .unwrap()
+        .eval(&empty_obj)
+        .unwrap_err();
+    assert!(
+        matches!(str_err, DocsError::LimitExceeded(_)),
+        "expected `?` to propagate LimitExceeded, got {str_err}"
+    );
+
+    let wrapped_node_bomb = format!("([0,1]{})?", " | [.,.]".repeat(20));
+    let node_err = QueryExpr::parse(&wrapped_node_bomb)
+        .unwrap()
+        .eval(&empty_obj)
+        .unwrap_err();
+    assert!(
+        matches!(node_err, DocsError::LimitExceeded(_)),
+        "expected `?` to propagate LimitExceeded for node bomb, got {node_err}"
+    );
 }

@@ -26,7 +26,7 @@ use crate::{
     error::DocsError,
     io_bridge::{
         default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
-        resolve_root_handle,
+        resolve_root_handle, run_blocking,
     },
 };
 
@@ -289,10 +289,15 @@ impl Tool for ReadPdfTool {
             end_page: input.end_page,
             decompression: self.config.decompression,
         });
-        let doc = match input.format {
-            Some(fmt) => reader.read_bytes_with_format(fmt, &file_bytes.bytes)?,
-            None => reader.read_bytes(relative_path.as_str(), &file_bytes.bytes)?,
-        };
+        let format_override = input.format;
+        let path_hint = relative_path.as_str().to_owned();
+        let total_file_size = file_bytes.total_size;
+        let raw_bytes = file_bytes.bytes;
+        let doc = run_blocking(&ctx.cancel, move || match format_override {
+            Some(fmt) => reader.read_bytes_with_format(fmt, &raw_bytes),
+            None => reader.read_bytes(&path_hint, &raw_bytes),
+        })
+        .await?;
 
         let text = if doc.markdown.is_empty() {
             format!("(no extractable text in {} document)", doc.format.as_str())
@@ -307,7 +312,7 @@ impl Tool for ReadPdfTool {
             "truncated": doc.truncated,
             "pages_extracted": doc.pages_extracted,
             "total_pages": doc.total_pages,
-            "file_size_bytes": file_bytes.total_size,
+            "file_size_bytes": total_file_size,
         });
 
         Ok(ToolOutput {

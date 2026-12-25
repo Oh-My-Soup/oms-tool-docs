@@ -70,7 +70,9 @@ fn read_vint_size(buf: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
         return None;
     }
     let slice = buf.get(pos..pos.checked_add(width)?)?;
-    let mask = 0xff_u8 >> width.min(8);
+    let mask = 0xff_u8
+        .checked_shr(u32::try_from(width).unwrap_or(8))
+        .unwrap_or(0);
     let mut value = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
 

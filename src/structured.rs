@@ -25,7 +25,7 @@ use crate::{
     error::DocsError,
     io_bridge::{
         default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
-        resolve_root_handle,
+        resolve_root_handle, run_blocking,
     },
 };
 
@@ -152,11 +152,19 @@ impl StructuredQueryEngine {
         compact: bool,
         max_output_bytes: usize,
     ) -> (String, bool) {
-        let mut lines = Vec::with_capacity(values.len());
-        for val in values {
+        let mut out = String::new();
+        let mut early_truncated = false;
+        for (idx, val) in values.iter().enumerate() {
+            if out.len() > max_output_bytes {
+                early_truncated = true;
+                break;
+            }
+            if idx > 0 {
+                out.push('\n');
+            }
             if raw {
                 if let Some(text) = val.as_str() {
-                    lines.push(text.to_owned());
+                    out.push_str(text);
                     continue;
                 }
             }
@@ -165,9 +173,10 @@ impl StructuredQueryEngine {
             } else {
                 serde_json::to_string_pretty(val).unwrap_or_else(|_| "null".to_owned())
             };
-            lines.push(rendered);
+            out.push_str(&rendered);
         }
-        truncate_utf8_bounded(lines.join("\n"), max_output_bytes)
+        let (bounded, cut) = truncate_utf8_bounded(out, max_output_bytes);
+        (bounded, early_truncated || cut)
     }
 }
 
@@ -317,28 +326,37 @@ impl Tool for ReadJsonTool {
         )
         .await?;
 
-        let utf8 = String::from_utf8(file_bytes.bytes).map_err(|_| {
-            DocsError::StructuredParse(format!(
-                "file `{}` is not valid UTF-8 text",
-                relative_path.as_str()
-            ))
-        })?;
+        let query_str = input.query.unwrap_or_else(|| ".".to_owned());
+        let path_hint = relative_path.as_str().to_owned();
+        let format_override = input.format;
+        let offset = input.offset.unwrap_or(0);
+        let limit = input.limit;
+        let raw_flag = input.raw;
+        let compact_flag = input.compact;
+        let raw_bytes = file_bytes.bytes;
+        let query_for_worker = query_str.clone();
 
-        let query_str = input.query.as_deref().unwrap_or(".");
-        let result = StructuredQueryEngine::query_text(
-            relative_path.as_str(),
-            &utf8,
-            input.format,
-            query_str,
-            input.offset.unwrap_or(0),
-            input.limit,
-        )?;
-        let (text, text_cut) = StructuredQueryEngine::format_values(
-            &result.values,
-            input.raw,
-            input.compact,
-            max_output,
-        );
+        let (result, text, text_cut) = run_blocking(&ctx.cancel, move || {
+            let utf8 = String::from_utf8(raw_bytes).map_err(|_| {
+                DocsError::StructuredParse(format!("file `{path_hint}` is not valid UTF-8 text"))
+            })?;
+            let query_res = StructuredQueryEngine::query_text(
+                &path_hint,
+                &utf8,
+                format_override,
+                &query_for_worker,
+                offset,
+                limit,
+            )?;
+            let (formatted, cut) = StructuredQueryEngine::format_values(
+                &query_res.values,
+                raw_flag,
+                compact_flag,
+                max_output,
+            );
+            Ok((query_res, formatted, cut))
+        })
+        .await?;
 
         let details_json = serde_json::json!({
             "path": relative_path.as_str(),

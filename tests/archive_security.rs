@@ -23,10 +23,11 @@ use oms_sdk::{
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_docs::{
-    ArchiveFormat, ArchiveInspector, DecompressionPolicy, DocsError, ReadArchiveTool,
-    validate_archive_entry_path,
+    ArchiveFormat, ArchiveInspector, DecompressionPolicy, DocsError, ReadArchiveConfig,
+    ReadArchiveTool, validate_archive_entry_path,
 };
 use tar::{Builder, EntryType, Header};
+use tempfile::TempDir;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 struct EpochRecordingProxy {
@@ -434,4 +435,317 @@ async fn archive_tool_enforces_fs_read_capability_grants_and_fencing_epochs() {
 
     let denied_err = tool.execute(denied_inv, make_ctx(proxy)).await.unwrap_err();
     assert!(matches!(denied_err, SdkError::CapabilityDenied(_)));
+}
+
+/// Patch the Central Directory header's host OS (UNIX = 3) and upper-16-bit POSIX `st_mode`
+/// inside `external_file_attributes` for `target_name` so security tests can craft authentic
+/// ZIP device, FIFO, socket, and special-mode entries bypassing `ZipWriter::start_file` masking.
+fn patch_zip_unix_mode(zip_bytes: &mut [u8], target_name: &str, unix_mode: u16) {
+    let mut patched = false;
+    let mut pos = 0_usize;
+    while pos + 46 <= zip_bytes.len() {
+        if &zip_bytes[pos..pos + 4] == b"PK\x01\x02" {
+            let name_len = usize::from(u16::from_le_bytes([
+                zip_bytes[pos + 28],
+                zip_bytes[pos + 29],
+            ]));
+            let extra_len = usize::from(u16::from_le_bytes([
+                zip_bytes[pos + 30],
+                zip_bytes[pos + 31],
+            ]));
+            let comment_len = usize::from(u16::from_le_bytes([
+                zip_bytes[pos + 32],
+                zip_bytes[pos + 33],
+            ]));
+            let name_start = pos + 46;
+            let name_end = name_start + name_len;
+            if name_end <= zip_bytes.len()
+                && &zip_bytes[name_start..name_end] == target_name.as_bytes()
+            {
+                // version made by: upper byte (offset 5) = 3 (Unix).
+                zip_bytes[pos + 5] = 3;
+                // external file attributes (offset 38..42): upper 16 bits carry POSIX st_mode.
+                let ext_attrs = u32::from(unix_mode) << 16;
+                zip_bytes[pos + 38..pos + 42].copy_from_slice(&ext_attrs.to_le_bytes());
+                patched = true;
+            }
+            pos = name_end + extra_len + comment_len;
+        } else {
+            pos += 1;
+        }
+    }
+    assert!(
+        patched,
+        "failed to locate central directory entry `{target_name}`"
+    );
+}
+
+#[test]
+fn zip_archive_rejects_posix_device_fifo_and_socket_modes() {
+    let inspector = ArchiveInspector::new();
+    for (label, mode) in [
+        ("char_dev", 0o020_644_u16),
+        ("block_dev", 0o060_644_u16),
+        ("fifo", 0o010_644_u16),
+        ("socket", 0o140_644_u16),
+    ] {
+        let mut zip_bytes = build_zip(&[("ok.txt", b"safe", None), (label, b"", None)]);
+        patch_zip_unix_mode(&mut zip_bytes, label, mode);
+        let list_err = inspector
+            .list_entries("special.zip", &zip_bytes, None, 0, 10)
+            .unwrap_err();
+        assert!(
+            matches!(list_err, DocsError::ZipSlip(_)),
+            "expected ZipSlip listing `{label}` (mode {mode:#o}), got {list_err}"
+        );
+        let extract_err = inspector
+            .extract_entry("special.zip", &zip_bytes, "ok.txt")
+            .unwrap_err();
+        assert!(
+            matches!(extract_err, DocsError::ZipSlip(_)),
+            "expected ZipSlip extracting alongside `{label}` (mode {mode:#o}), got {extract_err}"
+        );
+    }
+}
+
+#[test]
+fn archive_rejects_crafted_non_directory_and_symlink_root_dot_entries() {
+    let inspector = ArchiveInspector::new();
+
+    // ZIP: symlink named `.` and `./` must be rejected.
+    for root_name in [".", "./"] {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            writer
+                .add_symlink(root_name, "/etc/passwd", SimpleFileOptions::default())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let err = inspector
+            .list_entries("symdot.zip", &zip_bytes, None, 0, 10)
+            .unwrap_err();
+        assert!(
+            matches!(err, DocsError::ZipSlip(_)),
+            "expected ZipSlip for zip symlink `{root_name}`, got {err}"
+        );
+    }
+
+    // ZIP: regular file or FIFO/device named `.` or `./` must be rejected.
+    for (root_name, mode) in [
+        (".", 0o100_644_u16),
+        ("./", 0o100_644_u16),
+        (".", 0o010_644_u16),
+        ("./", 0o020_644_u16),
+    ] {
+        let mut zip_bytes = build_zip(&[(root_name, b"payload", None)]);
+        patch_zip_unix_mode(&mut zip_bytes, root_name, mode);
+        let err = inspector
+            .list_entries("filedot.zip", &zip_bytes, None, 0, 10)
+            .unwrap_err();
+        assert!(
+            matches!(err, DocsError::ZipSlip(_)),
+            "expected ZipSlip for zip non-dir `{root_name}` ({mode:#o}), got {err}"
+        );
+    }
+
+    // ZIP: legitimate empty directory `./` is harmlessly skipped.
+    let mut valid_zip_cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut valid_zip_cursor);
+        writer
+            .add_directory(
+                "./",
+                SimpleFileOptions::default().unix_permissions(0o040_755),
+            )
+            .unwrap();
+        writer
+            .start_file("ok.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.finish().unwrap();
+    }
+    let valid_listing = inspector
+        .list_entries("valid.zip", &valid_zip_cursor.into_inner(), None, 0, 10)
+        .unwrap();
+    assert_eq!(valid_listing.total_entries, 1);
+    assert_eq!(valid_listing.entries[0].path, "ok.txt");
+
+    // TAR: symlink, FIFO, and regular file named `.` or `./` must be rejected.
+    for (root_name, entry_type, payload) in [
+        (".", b'2', &[][..]),  // Symlink
+        ("./", b'2', &[][..]), // Symlink
+        (".", b'6', &[][..]),  // FIFO
+        (".", b'0', b"data"),  // Regular file
+        ("./", b'0', b"data"), // Regular file
+    ] {
+        let tar_bytes = build_raw_tar_with_untrusted_path(root_name, payload, entry_type);
+        let err = inspector
+            .list_entries("evildot.tar", &tar_bytes, None, 0, 10)
+            .unwrap_err();
+        assert!(
+            matches!(err, DocsError::ZipSlip(_)),
+            "expected ZipSlip for tar entry `{root_name}` type {entry_type}, got {err}"
+        );
+    }
+
+    // TAR: legitimate empty directory `./` is harmlessly skipped.
+    let mut valid_tar_builder = Builder::new(Vec::new());
+    let mut dir_header = Header::new_gnu();
+    dir_header.set_entry_type(EntryType::Directory);
+    dir_header.set_size(0);
+    dir_header.set_mode(0o755);
+    dir_header.set_cksum();
+    valid_tar_builder
+        .append_data(&mut dir_header, "./", &[][..])
+        .unwrap();
+    let mut file_header = Header::new_gnu();
+    file_header.set_size(5);
+    file_header.set_mode(0o644);
+    file_header.set_cksum();
+    valid_tar_builder
+        .append_data(&mut file_header, "ok.txt", &b"hello"[..])
+        .unwrap();
+    let valid_tar = valid_tar_builder.into_inner().unwrap();
+    let tar_listing = inspector
+        .list_entries("valid.tar", &valid_tar, None, 0, 10)
+        .unwrap();
+    assert_eq!(tar_listing.total_entries, 1);
+    assert_eq!(tar_listing.entries[0].path, "ok.txt");
+}
+
+struct UnknownTotalSizeStreamingProxy {
+    bytes: Vec<u8>,
+    reported_total_size: u64,
+}
+
+#[async_trait]
+impl HostCapProxy for UnknownTotalSizeStreamingProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        let start = usize::try_from(req.offset)
+            .unwrap_or(self.bytes.len())
+            .min(self.bytes.len());
+        let max_len = usize::try_from(req.max_bytes).unwrap_or(0);
+        let end = start.saturating_add(max_len).min(self.bytes.len());
+        Ok(HostFsReadResponse {
+            content: self.bytes[start..end].to_vec(),
+            eof: end >= self.bytes.len(),
+            total_size: self.reported_total_size,
+        })
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Ok(HostFsListResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn brokered_and_workspace_reads_respect_narrow_grants_eof_truncation_root_handle_and_cancel()
+{
+    let zip_bytes = build_zip(&[("hello.txt", b"hello bounded world", None)]);
+    assert!(zip_bytes.len() > 64);
+
+    // 1. Narrow valid `FsRead` grant (`max_read_bytes = 1 MiB` < default 16 MiB) must succeed.
+    let (proxy, _) = EpochRecordingProxy::new(vec![("small.zip", zip_bytes.clone())]);
+    let proxy: Arc<dyn HostCapProxy> = Arc::new(proxy);
+    let tool = ReadArchiveTool::new();
+    let mut narrow_inv = make_invocation(serde_json::json!({ "path": "small.zip" }));
+    narrow_inv.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(1_048_576),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let ok = tool
+        .execute(narrow_inv, make_ctx(Arc::clone(&proxy)))
+        .await
+        .unwrap();
+    assert_eq!(ok.details_json["total_entries"], 1);
+
+    // 2. Grant smaller than actual file size must fail closed with CapabilityDenied.
+    let mut tiny_grant_inv = make_invocation(serde_json::json!({ "path": "small.zip" }));
+    tiny_grant_inv.granted_capabilities = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(32),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let tiny_err = tool
+        .execute(tiny_grant_inv, make_ctx(proxy))
+        .await
+        .unwrap_err();
+    assert!(matches!(tiny_err, SdkError::CapabilityDenied(_)));
+
+    // 3. Broker returning `eof = false` with `total_size == 0` or stale smaller `total_size`
+    // must still detect truncation and fail closed when `reject_if_larger` is active.
+    for reported_total in [0_u64, 32_u64] {
+        let streaming_proxy: Arc<dyn HostCapProxy> = Arc::new(UnknownTotalSizeStreamingProxy {
+            bytes: zip_bytes.clone(),
+            reported_total_size: reported_total,
+        });
+        let tight_tool = ReadArchiveTool::with_config(ReadArchiveConfig {
+            max_input_bytes: 64,
+            ..ReadArchiveConfig::default()
+        });
+        let err = tight_tool
+            .execute(
+                make_invocation(serde_json::json!({ "path": "small.zip" })),
+                make_ctx(streaming_proxy),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidArgument(ref msg) if msg.contains("exceeds maximum allowed size")),
+            "expected size limit error for reported_total={reported_total}, got {err}"
+        );
+    }
+
+    // 4. Local `workspace_root` mode must reject unbound `root_handle` and check `ctx.cancel`.
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("local.zip"), &zip_bytes).unwrap();
+    let local_tool = ReadArchiveTool::new().with_workspace_root(workspace.path());
+    let deny_proxy: Arc<dyn HostCapProxy> = Arc::new(oms_sdk::DenyAllHostCapProxy::new("local"));
+
+    let unbound_err = local_tool
+        .execute(
+            make_invocation(serde_json::json!({
+                "root_handle": "secrets",
+                "path": "local.zip"
+            })),
+            make_ctx(Arc::clone(&deny_proxy)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unbound_err, SdkError::CapabilityDenied(_)));
+
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancel_ctx = ToolExecutionContext {
+        host_caps: deny_proxy,
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel: cancel_sig,
+        earlier_settled: EarlierSettled::default(),
+    };
+    let cancel_err = local_tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "local.zip" })),
+            cancel_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, SdkError::Cancelled(_)));
+
+    workspace.close().unwrap();
 }

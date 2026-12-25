@@ -16,8 +16,26 @@ use crate::{
 /// POSIX `S_IFMT` mask for file type bits in ZIP external attributes.
 const POSIX_FILE_TYPE_MASK: u32 = 0o170_000;
 
+/// POSIX `S_IFIFO` mode bit pattern identifying FIFO / named pipe nodes.
+const POSIX_FIFO_TYPE: u32 = 0o010_000;
+
+/// POSIX `S_IFCHR` mode bit pattern identifying character special device nodes.
+const POSIX_CHAR_DEV_TYPE: u32 = 0o020_000;
+
+/// POSIX `S_IFDIR` mode bit pattern identifying directories.
+const POSIX_DIR_TYPE: u32 = 0o040_000;
+
+/// POSIX `S_IFBLK` mode bit pattern identifying block special device nodes.
+const POSIX_BLOCK_DEV_TYPE: u32 = 0o060_000;
+
+/// POSIX `S_IFREG` mode bit pattern identifying regular files.
+const POSIX_REG_TYPE: u32 = 0o100_000;
+
 /// POSIX `S_IFLNK` mode bit pattern identifying symbolic links inside ZIP entries.
 const POSIX_SYMLINK_TYPE: u32 = 0o120_000;
+
+/// POSIX `S_IFSOCK` mode bit pattern identifying Unix domain sockets.
+const POSIX_SOCKET_TYPE: u32 = 0o140_000;
 
 fn map_zip_error(err: &ZipError) -> DocsError {
     match err {
@@ -26,16 +44,72 @@ fn map_zip_error(err: &ZipError) -> DocsError {
     }
 }
 
-fn reject_if_symlink(
+fn reject_unsafe_zip_entry_type(
     is_symlink: bool,
     unix_mode: Option<u32>,
     entry_name: &str,
 ) -> Result<(), DocsError> {
-    if is_symlink
-        || unix_mode.is_some_and(|mode| (mode & POSIX_FILE_TYPE_MASK) == POSIX_SYMLINK_TYPE)
-    {
+    if is_symlink {
         return Err(DocsError::ZipSlip(format!(
             "zip entry `{entry_name}` is a symbolic link, which is forbidden"
+        )));
+    }
+    if let Some(mode) = unix_mode {
+        match mode & POSIX_FILE_TYPE_MASK {
+            0 | POSIX_REG_TYPE | POSIX_DIR_TYPE => {}
+            POSIX_SYMLINK_TYPE => {
+                return Err(DocsError::ZipSlip(format!(
+                    "zip entry `{entry_name}` is a symbolic link, which is forbidden"
+                )));
+            }
+            POSIX_CHAR_DEV_TYPE | POSIX_BLOCK_DEV_TYPE | POSIX_FIFO_TYPE | POSIX_SOCKET_TYPE => {
+                return Err(DocsError::ZipSlip(format!(
+                    "zip entry `{entry_name}` is a device, FIFO, or socket node, which is forbidden"
+                )));
+            }
+            _ => {
+                return Err(DocsError::ZipSlip(format!(
+                    "zip entry `{entry_name}` has unsupported POSIX file type bits, which is forbidden"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_zip_directory(raw_name: &str, entry_is_dir: bool, unix_mode: Option<u32>) -> bool {
+    let file_type = unix_mode.map_or(0, |mode| mode & POSIX_FILE_TYPE_MASK);
+    match file_type {
+        POSIX_DIR_TYPE => true,
+        POSIX_REG_TYPE => false,
+        _ => entry_is_dir || raw_name.ends_with('/'),
+    }
+}
+
+fn validate_zip_root_dot_entry(
+    raw_name: &str,
+    is_symlink: bool,
+    entry_is_dir: bool,
+    unix_mode: Option<u32>,
+    compressed: u64,
+    uncompressed: u64,
+    budget: Option<&mut DecompressionBudget>,
+) -> Result<(), DocsError> {
+    reject_unsafe_zip_entry_type(is_symlink, unix_mode, raw_name)?;
+    let is_dir = is_zip_directory(raw_name, entry_is_dir, unix_mode);
+    if uncompressed > 0 {
+        if let Some(active_budget) = budget {
+            active_budget.account_declared_entry(compressed, uncompressed, raw_name)?;
+        }
+    }
+    if !is_dir {
+        return Err(DocsError::ZipSlip(format!(
+            "zip root-dot entry `{raw_name}` must be a regular directory"
+        )));
+    }
+    if uncompressed > 0 {
+        return Err(DocsError::ZipSlip(format!(
+            "zip root-dot directory entry `{raw_name}` must not carry file payload"
         )));
     }
     Ok(())
@@ -56,15 +130,24 @@ pub(crate) fn list_zip_entries(
             .by_index_raw(idx)
             .map_err(|err| map_zip_error(&err))?;
         let raw_name = entry.name().to_owned();
-        let Some(clean_path) = validate_archive_entry_path(&raw_name)? else {
-            continue;
-        };
-        reject_if_symlink(entry.is_symlink(), entry.unix_mode(), &clean_path)?;
-
-        let is_dir = entry.is_dir() || raw_name.ends_with('/');
         let compressed = entry.compressed_size();
         let uncompressed = entry.size();
-        if !is_dir {
+        let Some(clean_path) = validate_archive_entry_path(&raw_name)? else {
+            validate_zip_root_dot_entry(
+                &raw_name,
+                entry.is_symlink(),
+                entry.is_dir(),
+                entry.unix_mode(),
+                compressed,
+                uncompressed,
+                Some(&mut budget),
+            )?;
+            continue;
+        };
+        reject_unsafe_zip_entry_type(entry.is_symlink(), entry.unix_mode(), &clean_path)?;
+
+        let is_dir = is_zip_directory(&raw_name, entry.is_dir(), entry.unix_mode());
+        if !is_dir || uncompressed > 0 {
             budget.account_declared_entry(compressed, uncompressed, &clean_path)?;
         }
 
@@ -104,17 +187,24 @@ pub(crate) fn extract_zip_entry(
             .by_index_raw(idx)
             .map_err(|err| map_zip_error(&err))?;
         let raw_name = raw_entry.name().to_owned();
+        let compressed = raw_entry.compressed_size();
+        let uncompressed = raw_entry.size();
         let Some(clean_path) = validate_archive_entry_path(&raw_name)? else {
+            validate_zip_root_dot_entry(
+                &raw_name,
+                raw_entry.is_symlink(),
+                raw_entry.is_dir(),
+                raw_entry.unix_mode(),
+                compressed,
+                uncompressed,
+                Some(&mut list_budget),
+            )?;
             continue;
         };
-        reject_if_symlink(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean_path)?;
-        let is_dir = raw_entry.is_dir() || raw_name.ends_with('/');
-        if !is_dir {
-            list_budget.account_declared_entry(
-                raw_entry.compressed_size(),
-                raw_entry.size(),
-                &clean_path,
-            )?;
+        reject_unsafe_zip_entry_type(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean_path)?;
+        let is_dir = is_zip_directory(&raw_name, raw_entry.is_dir(), raw_entry.unix_mode());
+        if !is_dir || uncompressed > 0 {
+            list_budget.account_declared_entry(compressed, uncompressed, &clean_path)?;
         }
         if clean_path == normalized_target {
             if is_dir {
@@ -167,7 +257,7 @@ pub(crate) fn read_zip_member_checked(
             .map_err(|err| map_zip_error(&err))?;
         let raw_name = raw_entry.name().to_owned();
         if let Some(clean) = validate_archive_entry_path(&raw_name)? {
-            reject_if_symlink(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean)?;
+            reject_unsafe_zip_entry_type(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean)?;
             if clean == normalized {
                 if raw_entry.encrypted() {
                     return Err(DocsError::ArchiveFormat(format!(
@@ -177,6 +267,16 @@ pub(crate) fn read_zip_member_checked(
                 matched_index = Some(idx);
                 break;
             }
+        } else {
+            validate_zip_root_dot_entry(
+                &raw_name,
+                raw_entry.is_symlink(),
+                raw_entry.is_dir(),
+                raw_entry.unix_mode(),
+                raw_entry.compressed_size(),
+                raw_entry.size(),
+                None,
+            )?;
         }
     }
 
@@ -203,17 +303,26 @@ pub(crate) fn prevalidate_zip_package(
             .by_index_raw(idx)
             .map_err(|err| map_zip_error(&err))?;
         let raw_name = raw_entry.name().to_owned();
+        let compressed = raw_entry.compressed_size();
+        let uncompressed = raw_entry.size();
         let Some(clean_path) = validate_archive_entry_path(&raw_name)? else {
+            validate_zip_root_dot_entry(
+                &raw_name,
+                raw_entry.is_symlink(),
+                raw_entry.is_dir(),
+                raw_entry.unix_mode(),
+                compressed,
+                uncompressed,
+                Some(&mut budget),
+            )?;
             continue;
         };
-        reject_if_symlink(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean_path)?;
-        let is_dir = raw_entry.is_dir() || raw_name.ends_with('/');
+        reject_unsafe_zip_entry_type(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean_path)?;
+        let is_dir = is_zip_directory(&raw_name, raw_entry.is_dir(), raw_entry.unix_mode());
+        if !is_dir || uncompressed > 0 {
+            budget.account_declared_entry(compressed, uncompressed, &clean_path)?;
+        }
         if !is_dir {
-            budget.account_declared_entry(
-                raw_entry.compressed_size(),
-                raw_entry.size(),
-                &clean_path,
-            )?;
             member_names.push(clean_path);
         }
     }

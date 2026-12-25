@@ -7,20 +7,38 @@ use crate::{bounds::truncate_utf8_bounded, sqlite::SqliteTableSummary};
 /// Maximum UTF-8 bytes displayed for a single text cell in table rendering (`CS-37`).
 const MAX_TABLE_CELL_CHARS: usize = 120;
 
-/// Convert a SQLite cell value into a bounded [`serde_json::Value`].
-pub(crate) fn sqlite_value_to_json(val: rusqlite::types::ValueRef<'_>) -> Value {
+/// Convert a SQLite cell value into a bounded [`serde_json::Value`], slicing oversized UTF-8
+/// text values before full allocation when `max_text_bytes` is exceeded.
+///
+/// Returns `(value, was_truncated)`.
+pub(crate) fn sqlite_value_to_json_bounded(
+    val: rusqlite::types::ValueRef<'_>,
+    max_text_bytes: usize,
+) -> (Value, bool) {
     match val {
-        rusqlite::types::ValueRef::Null => Value::Null,
-        rusqlite::types::ValueRef::Integer(num) => Value::Number(Number::from(num)),
-        rusqlite::types::ValueRef::Real(num) => {
-            Number::from_f64(num).map_or_else(|| Value::String(num.to_string()), Value::Number)
-        }
+        rusqlite::types::ValueRef::Null => (Value::Null, false),
+        rusqlite::types::ValueRef::Integer(num) => (Value::Number(Number::from(num)), false),
+        rusqlite::types::ValueRef::Real(num) => (
+            Number::from_f64(num).map_or_else(|| Value::String(num.to_string()), Value::Number),
+            false,
+        ),
         rusqlite::types::ValueRef::Text(bytes) => {
-            Value::String(String::from_utf8_lossy(bytes).into_owned())
+            if bytes.len() <= max_text_bytes {
+                (
+                    Value::String(String::from_utf8_lossy(bytes).into_owned()),
+                    false,
+                )
+            } else {
+                let prefix = bytes.get(..max_text_bytes).unwrap_or(&[]);
+                let lossy = String::from_utf8_lossy(prefix).into_owned();
+                let (bounded, _) = truncate_utf8_bounded(lossy, max_text_bytes);
+                (Value::String(bounded), true)
+            }
         }
-        rusqlite::types::ValueRef::Blob(bytes) => {
-            Value::String(format!("<BLOB {} bytes>", bytes.len()))
-        }
+        rusqlite::types::ValueRef::Blob(bytes) => (
+            Value::String(format!("<BLOB {} bytes>", bytes.len())),
+            false,
+        ),
     }
 }
 

@@ -581,3 +581,103 @@ fn ooxml_zip_slip_relationship_target_is_rejected() {
         "expected ZipSlip, got {err}"
     );
 }
+
+#[test]
+fn xlsx_shared_string_amplification_bomb_truncates_early_within_output_budget() {
+    // Generate a 256 KiB incompressible ASCII shared string so it cleanly passes
+    // DecompressionPolicy's compression-ratio guard while amplifying 2,000x across cells.
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng_state: u64 = 0x5eed_cafe_beef_1234;
+    let mut big_shared = String::with_capacity(256 * 1024);
+    for _ in 0..(256 * 1024) {
+        rng_state = rng_state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx =
+            usize::try_from((rng_state >> 33) % u64::try_from(alphabet.len()).unwrap()).unwrap();
+        big_shared.push(char::from(alphabet[idx]));
+    }
+
+    let shared_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+         <si><t>{big_shared}</t></si></sst>"
+    );
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Amp" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+
+    // 200 rows x 10 cols = 2,000 references to the 256 KiB shared string (~512 MiB naive expansion)
+    // while keeping sheet1.xml under the 64 KiB ratio-check floor.
+    let mut sheet_xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+    );
+    for row_idx in 1..=200 {
+        sheet_xml.push_str("<row>");
+        for _ in 0..10 {
+            sheet_xml.push_str("<c t=\"s\"><v>0</v></c>");
+        }
+        sheet_xml.push_str("</row>");
+        let _ = row_idx;
+    }
+    sheet_xml.push_str("</sheetData></worksheet>");
+
+    let xlsx_bytes = build_zip_bytes(&[
+        ("xl/sharedStrings.xml", shared_xml.as_bytes()),
+        ("xl/workbook.xml", workbook_xml),
+        ("xl/_rels/workbook.xml.rels", rels_xml),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+
+    let opts = MarkitOptions {
+        max_output_bytes: 4_096,
+        ..MarkitOptions::default()
+    };
+    let doc = MarkitReader::with_options(opts)
+        .read_bytes("bomb.xlsx", &xlsx_bytes)
+        .unwrap();
+    assert_eq!(doc.format, DocumentFormat::Xlsx);
+    assert!(doc.truncated);
+    assert!(doc.markdown.len() <= 4_096);
+    assert!(doc.markdown.starts_with("## Amp"));
+}
+
+#[test]
+fn extensionless_files_named_after_format_fall_through_to_magic_bytes() {
+    for no_ext_name in [
+        "pdf", "csv", "tsv", "html", "docx", "xlsx", "pptx", "dir/csv", ".pdf",
+    ] {
+        assert_eq!(
+            DocumentFormat::from_extension(no_ext_name),
+            None,
+            "expected None for extensionless path `{no_ext_name}`"
+        );
+    }
+    assert_eq!(
+        DocumentFormat::from_extension("report.PDF"),
+        Some(DocumentFormat::Pdf)
+    );
+    assert_eq!(
+        DocumentFormat::from_extension("dir/index.HTM"),
+        Some(DocumentFormat::Html)
+    );
+
+    // An extensionless file literally named `csv` containing PDF bytes must fall through to PDF magic.
+    let pdf_bytes = build_two_page_pdf();
+    assert_eq!(
+        MarkitReader::detect_format("csv", &pdf_bytes),
+        Some(DocumentFormat::Pdf)
+    );
+    let parsed = MarkitReader::new().read_bytes("csv", &pdf_bytes).unwrap();
+    assert_eq!(parsed.format, DocumentFormat::Pdf);
+    assert!(parsed.markdown.contains("Alpha page summary"));
+}

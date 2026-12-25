@@ -62,7 +62,7 @@ use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use sqlite::{
-    READ_SQLITE_TOOL_ID, ReadSqliteConfig, ReadSqliteTool, SQLITE_HEADER_MAGIC,
+    READ_SQLITE_TOOL_ID, ReadSqliteConfig, ReadSqliteTool, SQLITE_HEADER_MAGIC, SQLITE_MAX_COLUMNS,
     SQLITE_MAX_COMPOUND_SELECT, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_LENGTH_BYTES,
     SQLITE_MAX_SQL_LENGTH_BYTES, SqliteInspector, SqliteLimits, SqliteOutputFormat,
     SqliteQueryResult, SqliteTableSchema, SqliteTableSummary, looks_like_sqlite_header,
