@@ -20,7 +20,10 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bounds::{DEFAULT_MAX_MEDIA_READ_BYTES, MediaContainerKind},
+    bounds::{
+        DEFAULT_MAX_MEDIA_READ_BYTES, DEFAULT_MAX_OUTPUT_BYTES, MediaContainerKind,
+        truncate_utf8_bounded,
+    },
     error::DocsError,
     io_bridge::{
         default_fs_read_capabilities, default_workspace_read_footprint, invocation_read_footprint,
@@ -100,66 +103,140 @@ pub struct MediaMetadata {
     pub image: Option<ImageStreamInfo>,
 }
 
+struct BoundedSummary {
+    out: String,
+    max_output_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedSummary {
+    const fn new(max_output_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_output_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, segment: &str) {
+        if self.truncated {
+            return;
+        }
+        let remaining = self.max_output_bytes.saturating_sub(self.out.len());
+        if segment.len() > remaining {
+            let mut cut = remaining;
+            while cut > 0 && !segment.is_char_boundary(cut) {
+                cut = cut.saturating_sub(1);
+            }
+            self.out.push_str(segment.get(..cut).unwrap_or(""));
+            self.truncated = true;
+        } else {
+            self.out.push_str(segment);
+        }
+    }
+
+    fn finish(self) -> (String, bool) {
+        let (bounded, cut) = truncate_utf8_bounded(self.out, self.max_output_bytes);
+        (bounded, self.truncated || cut)
+    }
+}
+
 impl MediaMetadata {
-    /// Format a compact human-readable summary of this media container and its streams.
+    /// Format a compact, UTF-8 byte-bounded human-readable summary of this media container and
+    /// its streams (`CS-37`).
     pub fn format_summary(&self) -> String {
-        let mut lines = vec![format!(
+        self.format_summary_bounded(DEFAULT_MAX_OUTPUT_BYTES).0
+    }
+
+    fn format_summary_bounded(&self, max_output_bytes: usize) -> (String, bool) {
+        let mut summary = BoundedSummary::new(max_output_bytes);
+
+        summary.push(&format!(
             "container: {} ({} bytes)",
             self.container.as_str(),
             self.file_size_bytes
-        )];
+        ));
         if let Some(ref brand) = self.major_brand {
-            lines.push(format!("brand: {brand}"));
+            summary.push("\nbrand: ");
+            summary.push(brand);
         }
         if let Some(dur) = self.duration_seconds {
-            lines.push(format!("duration: {dur:.3}s"));
+            summary.push(&format!("\nduration: {dur:.3}s"));
         }
         if let Some(ref img) = self.image {
-            let mut desc = format!("image: {}x{}", img.width, img.height);
+            summary.push(&format!("\nimage: {}x{}", img.width, img.height));
             if let Some(bits) = img.bit_depth {
-                desc.push_str(", ");
-                desc.push_str(&bits.to_string());
-                desc.push_str("-bit");
+                summary.push(&format!(", {bits}-bit"));
             }
             if let Some(ref space) = img.color_space {
-                desc.push_str(", ");
-                desc.push_str(space);
+                summary.push(", ");
+                summary.push(space);
             }
-            lines.push(desc);
         }
         for (idx, video) in self.video_streams.iter().enumerate() {
-            let mut parts = Vec::new();
+            if summary.truncated {
+                break;
+            }
+            summary.push(&format!("\nvideo[{idx}]: "));
+            let mut wrote_field = false;
             if let Some(ref codec) = video.codec {
-                parts.push(codec.clone());
+                summary.push(codec);
+                wrote_field = true;
             }
             if let (Some(width), Some(height)) = (video.width, video.height) {
-                parts.push(format!("{width}x{height}"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{width}x{height}"));
+                wrote_field = true;
             }
             if let Some(fps) = video.fps {
-                parts.push(format!("{fps:.2} fps"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{fps:.2} fps"));
             }
-            lines.push(format!("video[{idx}]: {}", parts.join(", ")));
         }
         for (idx, audio) in self.audio_streams.iter().enumerate() {
-            let mut parts = Vec::new();
+            if summary.truncated {
+                break;
+            }
+            summary.push(&format!("\naudio[{idx}]: "));
+            let mut wrote_field = false;
             if let Some(ref codec) = audio.codec {
-                parts.push(codec.clone());
+                summary.push(codec);
+                wrote_field = true;
             }
             if let Some(rate) = audio.sample_rate_hz {
-                parts.push(format!("{rate} Hz"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{rate} Hz"));
+                wrote_field = true;
             }
             if let Some(ch) = audio.channels {
-                parts.push(format!("{ch} ch"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{ch} ch"));
+                wrote_field = true;
             }
             if let Some(bits) = audio.bits_per_sample {
-                parts.push(format!("{bits}-bit"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{bits}-bit"));
+                wrote_field = true;
             }
             if let Some(kbps) = audio.bitrate_kbps {
-                parts.push(format!("{kbps} kbps"));
+                if wrote_field {
+                    summary.push(", ");
+                }
+                summary.push(&format!("{kbps} kbps"));
             }
-            lines.push(format!("audio[{idx}]: {}", parts.join(", ")));
         }
-        lines.join("\n")
+
+        summary.finish()
     }
 }
 
@@ -420,10 +497,11 @@ impl Tool for ReadMediaMetaTool {
             .await?
         };
 
-        let text = metadata.format_summary();
+        let (text, truncated) = metadata.format_summary_bounded(DEFAULT_MAX_OUTPUT_BYTES);
         let details_json = serde_json::json!({
             "path": relative_path.as_str(),
             "metadata": metadata,
+            "truncated": truncated,
         });
 
         Ok(ToolOutput {

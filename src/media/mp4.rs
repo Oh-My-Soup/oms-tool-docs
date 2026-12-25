@@ -15,6 +15,9 @@ const MAX_MP4_BOXES: usize = 4_096;
 /// Maximum `stts` entries summed per video track (`CS-37`).
 const MAX_STTS_ENTRIES: usize = 4_096;
 
+/// Maximum streams per media kind (`video` or `audio`) retained from an MP4 container (`CS-37`).
+const MAX_MP4_STREAMS: usize = 64;
+
 #[derive(Debug, Clone, Copy)]
 struct BoxHeader {
     fourcc: [u8; 4],
@@ -533,7 +536,7 @@ fn finalize_track(track: TrackAccum, state: &mut Mp4ParseState) {
     };
 
     match track.handler {
-        Some(handler) if &handler == b"vide" => {
+        Some(handler) if &handler == b"vide" && state.video_streams.len() < MAX_MP4_STREAMS => {
             let fps = match (
                 track.mdhd_timescale,
                 track.stts_samples,
@@ -554,7 +557,7 @@ fn finalize_track(track: TrackAccum, state: &mut Mp4ParseState) {
                 duration_seconds: track_duration,
             });
         }
-        Some(handler) if &handler == b"soun" => {
+        Some(handler) if &handler == b"soun" && state.audio_streams.len() < MAX_MP4_STREAMS => {
             state.audio_streams.push(AudioStreamInfo {
                 codec: track.codec,
                 sample_rate_hz: track.audio_sample_rate.or(track.mdhd_timescale),

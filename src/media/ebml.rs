@@ -1,7 +1,7 @@
 //! Pure-Rust bounded `WebM` / Matroska EBML header metadata parser (`CS-36`, `CS-37`).
 
 use crate::{
-    bounds::MediaContainerKind,
+    bounds::{MediaContainerKind, truncate_utf8_bounded},
     error::DocsError,
     media::{AudioStreamInfo, MediaMetadata, VideoStreamInfo},
 };
@@ -14,6 +14,12 @@ const MAX_EBML_ELEMENTS: usize = 4_096;
 
 /// Maximum EBML element nesting depth (`CS-37`).
 const MAX_EBML_DEPTH: usize = 12;
+
+/// Maximum UTF-8 byte length retained for EBML string metadata fields (`DocType`, `CodecID`) (`CS-37`).
+const MAX_EBML_STRING_BYTES: usize = 128;
+
+/// Maximum streams per media kind (`video` or `audio`) retained from an EBML header (`CS-37`).
+const MAX_EBML_STREAMS: usize = 64;
 
 // Standard EBML / Matroska / WebM element IDs
 const ID_EBML: u32 = 0x1a45_dfa3;
@@ -125,6 +131,28 @@ fn read_float_be(payload: &[u8]) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Decode a bounded, sanitized EBML text metadata field (`DocType` or `CodecID`), stopping at the
+/// first `0x00` padding byte, stripping control characters, and capping UTF-8 byte length (`CS-37`).
+fn decode_ebml_text(payload: &[u8], lowercase: bool) -> Option<String> {
+    let prefix = payload
+        .get(..payload.len().min(MAX_EBML_STRING_BYTES))
+        .unwrap_or(payload);
+    let before_nul = prefix.split(|&byte| byte == 0).next().unwrap_or(&[]);
+    let decoded = String::from_utf8_lossy(before_nul);
+    let sanitized: String = decoded.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if lowercase {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    };
+    let (bounded, _) = truncate_utf8_bounded(normalized, MAX_EBML_STRING_BYTES);
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 struct EbmlState {
@@ -259,11 +287,7 @@ fn walk_elements(
                 walk_elements(buf, payload_start, elem_end, depth.saturating_add(1), state)?;
             }
             ID_DOCTYPE => {
-                let text = String::from_utf8_lossy(payload)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_ascii_lowercase();
-                if !text.is_empty() {
+                if let Some(text) = decode_ebml_text(payload, true) {
                     state.doc_type = Some(text);
                 }
             }
@@ -383,11 +407,7 @@ fn walk_track_entry(
         match elem_id {
             ID_TRACK_TYPE => track.track_type = read_uint_be(payload),
             ID_CODEC_ID => {
-                let codec = String::from_utf8_lossy(payload)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_owned();
-                if !codec.is_empty() {
+                if let Some(codec) = decode_ebml_text(payload, false) {
                     track.codec_id = Some(codec);
                 }
             }
@@ -435,7 +455,7 @@ fn walk_track_entry(
 
 fn finalize_ebml_track(track: EbmlTrackAccum, state: &mut EbmlState) {
     match track.track_type {
-        Some(1) => {
+        Some(1) if state.video_streams.len() < MAX_EBML_STREAMS => {
             state.video_streams.push(VideoStreamInfo {
                 codec: track.codec_id,
                 width: track.pixel_width,
@@ -444,7 +464,7 @@ fn finalize_ebml_track(track: EbmlTrackAccum, state: &mut EbmlState) {
                 duration_seconds: None,
             });
         }
-        Some(2) => {
+        Some(2) if state.audio_streams.len() < MAX_EBML_STREAMS => {
             state.audio_streams.push(AudioStreamInfo {
                 codec: track.codec_id,
                 sample_rate_hz: track.sampling_freq,

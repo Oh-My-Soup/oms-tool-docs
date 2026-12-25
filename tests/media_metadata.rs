@@ -9,7 +9,10 @@ use oms_sdk::{
     CancelSignal, EarlierSettled, HostCapProxy, HostFsListRequest, HostFsListResponse,
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
-use oms_tool_docs::{MediaContainerKind, MediaMetaInspector, ReadMediaMetaTool};
+use oms_tool_docs::{
+    DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_MEDIA_READ_BYTES, MediaContainerKind, MediaMetaInspector,
+    MediaMetadata, ReadMediaMetaTool, VideoStreamInfo,
+};
 
 struct CountingWindowProxy {
     files: BTreeMap<String, Vec<u8>>,
@@ -184,8 +187,11 @@ fn build_synthetic_mp4(mdat_len: usize) -> Vec<u8> {
 fn ebml_vint_size(len: usize) -> Vec<u8> {
     if len < 0x7f {
         vec![0x80 | u8::try_from(len).unwrap()]
-    } else {
+    } else if len < 0x3fff {
         let val = u16::try_from(len).unwrap() | 0x4000;
+        val.to_be_bytes().to_vec()
+    } else {
+        let val = u32::try_from(len).unwrap() | 0x1000_0000;
         val.to_be_bytes().to_vec()
     }
 }
@@ -536,4 +542,193 @@ fn wav_mp3_and_flac_headers_extract_codec_sample_rate_channels_and_duration() {
     assert_eq!(flac_meta.audio_streams[0].sample_rate_hz, Some(48_000));
     assert_eq!(flac_meta.audio_streams[0].channels, Some(2));
     assert_eq!(flac_meta.audio_streams[0].bits_per_sample, Some(24));
+}
+
+fn build_ebml_with_custom_strings(doctype_bytes: &[u8], codec_id_bytes: &[u8]) -> Vec<u8> {
+    let doctype = ebml_elem(&[0x42, 0x82], doctype_bytes);
+    let ebml_hdr = ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &doctype);
+
+    let video_dims = [
+        ebml_elem(&[0xb0], &640_u16.to_be_bytes()),
+        ebml_elem(&[0xba], &480_u16.to_be_bytes()),
+    ]
+    .concat();
+    let v_track = ebml_elem(
+        &[0xae],
+        &[
+            ebml_elem(&[0x83], &[1]),
+            ebml_elem(&[0x86], codec_id_bytes),
+            ebml_elem(&[0xe0], &video_dims),
+        ]
+        .concat(),
+    );
+    let tracks = ebml_elem(&[0x16, 0x54, 0xae, 0x6b], &v_track);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &tracks);
+    [ebml_hdr, segment].concat()
+}
+
+#[test]
+fn webm_ebml_oversized_doctype_and_codec_id_are_bounded_and_sanitized() {
+    // 1. Oversized payloads with embedded control bytes are capped and stripped cleanly.
+    let mut big_doctype = b"custom\x01\x1b[31m\n\r\t".to_vec();
+    big_doctype.extend(std::iter::repeat_n(b'A', 256 * 1024));
+    let mut big_codec = b"V_TEST\x01\x02\nspoof\x7f".to_vec();
+    big_codec.extend(std::iter::repeat_n(b'Z', 512 * 1024));
+
+    let oversized = build_ebml_with_custom_strings(&big_doctype, &big_codec);
+    let meta = MediaMetaInspector::inspect_bytes(&oversized, None).unwrap();
+
+    let brand = meta.major_brand.as_deref().unwrap();
+    assert!(
+        brand.len() <= 128,
+        "doc_type exceeded safe cap: {}",
+        brand.len()
+    );
+    assert!(brand.starts_with("custom[31m"));
+    assert!(brand.chars().all(|ch| !ch.is_control()));
+
+    assert_eq!(meta.video_streams.len(), 1);
+    let codec = meta.video_streams[0].codec.as_deref().unwrap();
+    assert!(
+        codec.len() <= 128,
+        "codec_id exceeded safe cap: {}",
+        codec.len()
+    );
+    assert!(codec.starts_with("V_TESTspoof"));
+    assert!(codec.chars().all(|ch| !ch.is_control()));
+
+    // 2. Pure control-byte payloads sanitize to None instead of JSON-escaping megabytes.
+    let ctrl_only = vec![0x01_u8; 256 * 1024];
+    let ctrl_ebml = build_ebml_with_custom_strings(&ctrl_only, &ctrl_only);
+    let ctrl_meta = MediaMetaInspector::inspect_bytes(&ctrl_ebml, None).unwrap();
+    assert_eq!(ctrl_meta.major_brand, None);
+    assert_eq!(ctrl_meta.video_streams[0].codec, None);
+
+    // 3. Valid "webm" with large trailing NUL padding still identifies WebM cleanly.
+    let mut nul_padded_webm = b"webm".to_vec();
+    nul_padded_webm.extend(std::iter::repeat_n(0_u8, 64 * 1024));
+    let padded_ebml = build_ebml_with_custom_strings(&nul_padded_webm, b"V_VP9\0\0\0");
+    let padded_meta = MediaMetaInspector::inspect_bytes(&padded_ebml, None).unwrap();
+    assert_eq!(padded_meta.container, MediaContainerKind::Webm);
+    assert_eq!(padded_meta.major_brand.as_deref(), Some("webm"));
+    assert_eq!(padded_meta.video_streams[0].codec.as_deref(), Some("V_VP9"));
+
+    // 4. Excessive track entry floods are capped cleanly per stream kind.
+    let doctype = ebml_elem(&[0x42, 0x82], b"webm");
+    let ebml_hdr = ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &doctype);
+    let mut track_entries = Vec::new();
+    for _ in 0..120 {
+        track_entries.extend_from_slice(&ebml_elem(
+            &[0xae],
+            &[ebml_elem(&[0x83], &[1]), ebml_elem(&[0x86], b"V_VP9")].concat(),
+        ));
+        track_entries.extend_from_slice(&ebml_elem(
+            &[0xae],
+            &[ebml_elem(&[0x83], &[2]), ebml_elem(&[0x86], b"A_OPUS")].concat(),
+        ));
+    }
+    let tracks = ebml_elem(&[0x16, 0x54, 0xae, 0x6b], &track_entries);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &tracks);
+    let many_tracks_ebml = [ebml_hdr, segment].concat();
+    let many_meta = MediaMetaInspector::inspect_bytes(&many_tracks_ebml, None).unwrap();
+    assert_eq!(many_meta.video_streams.len(), 64);
+    assert_eq!(many_meta.audio_streams.len(), 64);
+}
+
+#[tokio::test]
+async fn read_media_meta_tool_bounds_formatted_summary_and_details_for_oversized_ebml_strings() {
+    // 1.5 MiB doc_type + 1.5 MiB codec_id filled with control bytes and ASCII characters.
+    let mut huge_doctype = Vec::with_capacity(1_536 * 1024);
+    huge_doctype.extend_from_slice(b"huge");
+    huge_doctype.extend(std::iter::repeat_n(b'x', 1_024 * 1024));
+    huge_doctype.extend(std::iter::repeat_n(0x01_u8, 512 * 1024));
+
+    let mut huge_codec = Vec::with_capacity(1_536 * 1024);
+    huge_codec.extend_from_slice(b"V_HUGE\x01");
+    huge_codec.extend(std::iter::repeat_n(b'y', 1_024 * 1024));
+    huge_codec.extend(std::iter::repeat_n(0x02_u8, 512 * 1024));
+
+    let ebml_bytes = build_ebml_with_custom_strings(&huge_doctype, &huge_codec);
+    let proxy: Arc<dyn HostCapProxy> = Arc::new(CountingWindowProxy::from_entries(vec![(
+        "clips/oversized.mkv",
+        ebml_bytes,
+    )]));
+    let tool = ReadMediaMetaTool::new();
+
+    let out = tool
+        .execute(
+            make_invocation(serde_json::json!({
+                "path": "clips/oversized.mkv",
+                "max_read_bytes": HARD_MAX_MEDIA_READ_BYTES
+            })),
+            make_ctx(proxy),
+        )
+        .await
+        .unwrap();
+
+    let ContentBlock::Text { text } = &out.content_blocks[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        text.len() <= DEFAULT_MAX_OUTPUT_BYTES,
+        "formatted summary exceeded DEFAULT_MAX_OUTPUT_BYTES: {}",
+        text.len()
+    );
+    assert!(
+        text.len() < 4_096,
+        "sanitized EBML summary should stay compact, got {} bytes",
+        text.len()
+    );
+    assert!(
+        text.chars().all(|ch| ch == '\n' || !ch.is_control()),
+        "summary must not contain control characters"
+    );
+
+    let serialized_details = serde_json::to_string(&out.details_json).unwrap();
+    assert!(
+        serialized_details.len() <= DEFAULT_MAX_OUTPUT_BYTES,
+        "details_json exceeded DEFAULT_MAX_OUTPUT_BYTES: {}",
+        serialized_details.len()
+    );
+    assert!(
+        serialized_details.len() < 4_096,
+        "sanitized EBML details_json should stay compact, got {} bytes",
+        serialized_details.len()
+    );
+    assert!(
+        out.details_json["metadata"]["major_brand"]
+            .as_str()
+            .unwrap()
+            .len()
+            <= 128
+    );
+    assert!(
+        out.details_json["metadata"]["video_streams"][0]["codec"]
+            .as_str()
+            .unwrap()
+            .len()
+            <= 128
+    );
+    assert_eq!(out.details_json["truncated"], false);
+
+    // Direct MediaMetadata::format_summary() also enforces DEFAULT_MAX_OUTPUT_BYTES on oversized structs.
+    let synthetic = MediaMetadata {
+        container: MediaContainerKind::Matroska,
+        file_size_bytes: 1_048_576,
+        duration_seconds: Some(1.0),
+        major_brand: Some("é".repeat(DEFAULT_MAX_OUTPUT_BYTES)),
+        compatible_brands: Vec::new(),
+        video_streams: vec![VideoStreamInfo {
+            codec: Some("V_TEST".to_owned()),
+            width: Some(1920),
+            height: Some(1080),
+            fps: None,
+            duration_seconds: None,
+        }],
+        audio_streams: Vec::new(),
+        image: None,
+    };
+    let summary = synthetic.format_summary();
+    assert!(summary.len() <= DEFAULT_MAX_OUTPUT_BYTES);
+    assert!(summary.starts_with("container: matroska (1048576 bytes)\nbrand: "));
 }
