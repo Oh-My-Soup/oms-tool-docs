@@ -16,11 +16,14 @@ const MAX_YAML_DEPTH: usize = 64;
 /// Maximum total YAML nodes allocated during a single parse (`CS-37`).
 const MAX_YAML_NODES: usize = 50_000;
 
-#[derive(Debug, Clone)]
-struct YamlLine {
+/// Maximum non-empty YAML lines buffered during a single parse (`CS-37`).
+const MAX_YAML_LINES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy)]
+struct YamlLine<'src> {
     line_no: usize,
     indent: usize,
-    content: String,
+    content: &'src str,
 }
 
 struct ParseBudget {
@@ -46,22 +49,43 @@ impl ParseBudget {
     }
 }
 
-/// Parse a YAML document into a [`serde_json::Value`] under strict depth and node limits.
-pub(crate) fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, DocsError> {
-    let src = yaml_src.strip_prefix('\u{feff}').unwrap_or(yaml_src);
-    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
-
-    let mut raw_lines: Vec<(usize, &str)> = Vec::new();
-    for (idx, line) in normalized.split('\n').enumerate() {
-        raw_lines.push((idx.saturating_add(1), line));
+fn split_next_yaml_line(rest: &str) -> Option<(&str, &str)> {
+    if rest.is_empty() {
+        return None;
     }
+    let bytes = rest.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            let line = rest.get(..idx).unwrap_or("");
+            let tail = rest.get(idx.saturating_add(1)..).unwrap_or("");
+            return Some((line, tail));
+        }
+        if byte == b'\r' {
+            let line = rest.get(..idx).unwrap_or("");
+            let next_idx = if bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
+                idx.saturating_add(2)
+            } else {
+                idx.saturating_add(1)
+            };
+            let tail = rest.get(next_idx..).unwrap_or("");
+            return Some((line, tail));
+        }
+    }
+    Some((rest, ""))
+}
 
-    let mut lines: Vec<YamlLine> = Vec::new();
-    let mut raw_idx = 0_usize;
-    while let Some(&(line_no, raw_line)) = raw_lines.get(raw_idx) {
+/// Parse a YAML document into a [`serde_json::Value`] under strict depth, line, and node limits.
+pub(crate) fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, DocsError> {
+    let mut remaining = yaml_src.strip_prefix('\u{feff}').unwrap_or(yaml_src);
+
+    let mut lines: Vec<YamlLine<'_>> = Vec::new();
+    let mut line_no = 0_usize;
+    while let Some((raw_line, next_remaining)) = split_next_yaml_line(remaining) {
+        remaining = next_remaining;
+        line_no = line_no.saturating_add(1);
+
         let without_comment = strip_yaml_comment(raw_line);
         if without_comment.trim().is_empty() {
-            raw_idx = raw_idx.saturating_add(1);
             continue;
         }
         let content = without_comment.trim_start_matches(' ');
@@ -73,15 +97,18 @@ pub(crate) fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, DocsError> {
         let indent = without_comment.len().saturating_sub(content.len());
         let trimmed = content.trim_end();
         if indent == 0 && (trimmed == "---" || trimmed == "...") {
-            raw_idx = raw_idx.saturating_add(1);
             continue;
+        }
+        if lines.len() >= MAX_YAML_LINES {
+            return Err(DocsError::LimitExceeded(format!(
+                "YAML document exceeds maximum line limit ({MAX_YAML_LINES})"
+            )));
         }
         lines.push(YamlLine {
             line_no,
             indent,
-            content: trimmed.to_owned(),
+            content: trimmed,
         });
-        raw_idx = raw_idx.saturating_add(1);
     }
 
     let Some(first) = lines.first() else {
@@ -150,7 +177,7 @@ fn check_no_anchor_or_alias(token: &str, line_no: usize) -> Result<(), DocsError
 }
 
 fn parse_block(
-    lines: &[YamlLine],
+    lines: &[YamlLine<'_>],
     pos: &mut usize,
     expected_indent: usize,
     depth: usize,
@@ -162,17 +189,18 @@ fn parse_block(
         )));
     }
     let Some(line) = lines.get(*pos) else {
+        budget.record_node()?;
         return Ok(Value::Null);
     };
-    if is_sequence_item(&line.content) {
+    if is_sequence_item(line.content) {
         parse_sequence(lines, pos, expected_indent, depth, budget)
-    } else if split_mapping_entry(&line.content).is_some() {
+    } else if split_mapping_entry(line.content).is_some() {
         parse_mapping(lines, pos, expected_indent, depth, budget)
     } else {
-        let content = line.content.clone();
+        let content = line.content;
         let line_no = line.line_no;
         *pos = pos.saturating_add(1);
-        parse_value_expr(&content, line_no, depth, budget)
+        parse_value_expr(content, line_no, depth, budget)
     }
 }
 
@@ -181,7 +209,7 @@ fn is_sequence_item(content: &str) -> bool {
 }
 
 fn parse_sequence(
-    lines: &[YamlLine],
+    lines: &[YamlLine<'_>],
     pos: &mut usize,
     expected_indent: usize,
     depth: usize,
@@ -200,7 +228,7 @@ fn parse_sequence(
                 line.line_no
             )));
         }
-        if !is_sequence_item(&line.content) {
+        if !is_sequence_item(line.content) {
             break;
         }
         let line_no = line.line_no;
@@ -219,9 +247,11 @@ fn parse_sequence(
                     )?;
                     items.push(child);
                 } else {
+                    budget.record_node()?;
                     items.push(Value::Null);
                 }
             } else {
+                budget.record_node()?;
                 items.push(Value::Null);
             }
             continue;
@@ -253,10 +283,10 @@ fn parse_sequence(
                         cont.line_no
                     )));
                 }
-                if is_sequence_item(&cont.content) {
+                if is_sequence_item(cont.content) {
                     break;
                 }
-                let Some((k2_raw, v2_raw)) = split_mapping_entry(&cont.content) else {
+                let Some((k2_raw, v2_raw)) = split_mapping_entry(cont.content) else {
                     return Err(DocsError::StructuredParse(format!(
                         "expected YAML mapping entry at line {}",
                         cont.line_no
@@ -264,10 +294,9 @@ fn parse_sequence(
                 };
                 let cont_line = cont.line_no;
                 let k2 = parse_yaml_key(k2_raw, cont_line)?;
-                let v2_owned = v2_raw.to_owned();
                 *pos = pos.saturating_add(1);
                 let v2 = parse_mapping_value(
-                    &v2_owned,
+                    v2_raw,
                     cont_line,
                     item_indent,
                     lines,
@@ -292,7 +321,7 @@ fn parse_sequence(
 }
 
 fn parse_mapping(
-    lines: &[YamlLine],
+    lines: &[YamlLine<'_>],
     pos: &mut usize,
     expected_indent: usize,
     depth: usize,
@@ -311,10 +340,10 @@ fn parse_mapping(
                 line.line_no
             )));
         }
-        if is_sequence_item(&line.content) {
+        if is_sequence_item(line.content) {
             break;
         }
-        let Some((key_raw, val_raw)) = split_mapping_entry(&line.content) else {
+        let Some((key_raw, val_raw)) = split_mapping_entry(line.content) else {
             return Err(DocsError::StructuredParse(format!(
                 "expected YAML `key: value` entry at line {}",
                 line.line_no
@@ -322,11 +351,10 @@ fn parse_mapping(
         };
         let line_no = line.line_no;
         let key = parse_yaml_key(key_raw, line_no)?;
-        let val_owned = val_raw.to_owned();
         *pos = pos.saturating_add(1);
 
         let value = parse_mapping_value(
-            &val_owned,
+            val_raw,
             line_no,
             expected_indent,
             lines,
@@ -344,7 +372,7 @@ fn parse_mapping_value(
     val_raw: &str,
     line_no: usize,
     parent_indent: usize,
-    lines: &[YamlLine],
+    lines: &[YamlLine<'_>],
     pos: &mut usize,
     depth: usize,
     budget: &mut ParseBudget,
@@ -360,7 +388,7 @@ fn parse_mapping_value(
             if next_line.indent > parent_indent {
                 return parse_block(lines, pos, next_line.indent, depth, budget);
             }
-            if next_line.indent == parent_indent && is_sequence_item(&next_line.content) {
+            if next_line.indent == parent_indent && is_sequence_item(next_line.content) {
                 return parse_sequence(lines, pos, parent_indent, depth, budget);
             }
         }
@@ -377,7 +405,7 @@ fn is_block_scalar_indicator(val: &str) -> bool {
 fn consume_block_scalar(
     indicator: &str,
     parent_indent: usize,
-    lines: &[YamlLine],
+    lines: &[YamlLine<'_>],
     pos: &mut usize,
 ) -> String {
     let folded = indicator.starts_with('>');
@@ -391,7 +419,7 @@ fn consume_block_scalar(
         let base = *base_indent.get_or_insert(line.indent);
         let extra = line.indent.saturating_sub(base);
         let mut text = " ".repeat(extra);
-        text.push_str(&line.content);
+        text.push_str(line.content);
         collected.push(text);
         *pos = pos.saturating_add(1);
     }
@@ -525,6 +553,11 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, DocsError>
             b',' if depth == 0 => {
                 let piece = inner.get(start..pos).unwrap_or("").trim();
                 if !piece.is_empty() {
+                    if items.len() >= MAX_YAML_NODES {
+                        return Err(DocsError::LimitExceeded(format!(
+                            "YAML flow collection exceeds maximum node limit ({MAX_YAML_NODES})"
+                        )));
+                    }
                     items.push(piece);
                 }
                 start = pos.saturating_add(1);

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ContentBlock, MountMode, RelativeResourcePath, SchedulingClass,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, SchedulingClass,
     SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
@@ -24,8 +24,9 @@ use crate::{
     },
     error::DocsError,
     io_bridge::{
-        default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
-        resolve_root_handle, run_blocking,
+        default_fs_read_capabilities, default_workspace_read_footprint, invocation_read_footprint,
+        parse_non_root_relative_path, read_file_bounded, resolve_root_handle, run_blocking,
+        single_file_fs_read_capabilities,
     },
 };
 
@@ -279,8 +280,8 @@ impl Tool for ReadJsonTool {
                 "additionalProperties": false,
                 "required": ["path"],
                 "properties": {
-                    "root_handle": { "type": "string", "description": "Optional workspace root handle (defaults to \"workspace\")." },
-                    "path": { "type": "string", "description": "Workspace-relative path to the JSON, JSONL, YAML, or TOML file." },
+                    "root_handle": { "type": "string", "minLength": 1, "description": "Optional workspace root handle (defaults to \"workspace\")." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the JSON, JSONL, YAML, or TOML file." },
                     "query": { "type": "string", "description": "Pure-Rust jq-style filter expression (defaults to \".\")." },
                     "format": { "type": "string", "enum": ["json", "jsonl", "yaml", "toml"], "description": "Optional explicit format override." },
                     "raw": { "type": "boolean", "description": "Emit string values without JSON quotes (like `jq -r`)." },
@@ -299,6 +300,24 @@ impl Tool for ReadJsonTool {
         }
     }
 
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input: ReadJsonInput = serde_json::from_value(arguments.clone())
+            .map_err(|err| SdkError::InvalidArgument(format!("invalid read_json input: {err}")))?;
+        let root_handle = resolve_root_handle(input.root_handle)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_JSON_TOOL_ID)?;
+        let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
+        Ok(single_file_fs_read_capabilities(
+            self.config.workspace_root.as_deref(),
+            root_handle,
+            relative_path,
+            max_input,
+        )?)
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        invocation_read_footprint(arguments)
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -307,7 +326,7 @@ impl Tool for ReadJsonTool {
         let input: ReadJsonInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|err| SdkError::InvalidArgument(format!("invalid read_json input: {err}")))?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let relative_path = RelativeResourcePath::parse(&input.path)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_JSON_TOOL_ID)?;
         let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
         let max_output = clamp_byte_limit(
             input.max_output_bytes,

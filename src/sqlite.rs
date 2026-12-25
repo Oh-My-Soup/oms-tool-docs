@@ -1,8 +1,10 @@
 //! Strictly read-only SQLite inspector (`SqliteInspector`) and OMS Slot 3 tool (`ReadSqliteTool`).
 //!
 //! Enforces multi-layered read-only safety:
-//! 1. `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` (no URI flags) or read-only
-//!    `deserialize_read_exact` for brokered bytes.
+//! 1. `ConfinedRoot` bounded reads into read-only `deserialize_read_exact` for workspace-confined
+//!    and brokered snapshots (zero TOCTOU, zero sidecar opens, zero filesystem writes), or
+//!    `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW` with WAL/sidecar
+//!    rejection for direct file opens.
 //! 2. `PRAGMA query_only = ON;` and `PRAGMA trusted_schema = OFF;`.
 //! 3. Strict SQLite runtime limits (`SQLITE_LIMIT_ATTACHED = 0`, length, SQL length, expr depth).
 //! 4. Fail-closed SQLite authorizer callback allowing ONLY `SELECT`/`READ`/safe functions.
@@ -23,8 +25,9 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ContentBlock, MountMode, RelativeResourcePath, SchedulingClass,
-    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode,
+    RelativeResourcePath, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
+    ToolOutput,
 };
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
@@ -34,7 +37,10 @@ use serde_json::{Map, Value};
 
 pub use self::policy::validate_readonly_sql;
 use self::{
-    policy::{quote_sqlite_ident, readonly_authorizer},
+    policy::{
+        quote_sqlite_ident, readonly_authorizer, validate_confined_sqlite_sidecars,
+        validate_direct_sqlite_file, validate_sqlite_image_header,
+    },
     render::{
         render_rows_as_json, render_rows_as_table, render_table_list, sqlite_value_to_json_bounded,
     },
@@ -47,9 +53,10 @@ use crate::{
     },
     error::DocsError,
     io_bridge::{
-        default_fs_read_capabilities, default_workspace_read_footprint, read_file_bounded,
-        resolve_authorized_read_budget, resolve_confined_file_path, resolve_root_handle,
-        run_blocking, validate_workspace_root_handle,
+        default_fs_read_capabilities, default_workspace_read_footprint, invocation_read_footprint,
+        parse_non_root_relative_path, read_file_bounded, resolve_authorized_read_budget,
+        resolve_root_handle, run_blocking, single_file_fs_read_capabilities,
+        validate_workspace_root_handle,
     },
 };
 
@@ -150,62 +157,82 @@ pub struct SqliteInspector {
 }
 
 impl SqliteInspector {
-    /// Open an existing on-disk SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY` +
-    /// `PRAGMA query_only = ON` + authorizer + limits).
+    /// Open an existing on-disk SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY |
+    /// SQLITE_OPEN_NOFOLLOW` + symlink/WAL/sidecar rejection + `PRAGMA query_only = ON` +
+    /// authorizer + limits).
     pub fn open_readonly_file(path: &Path, limits: SqliteLimits) -> Result<Self, DocsError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        validate_direct_sqlite_file(path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(path, flags).map_err(|err| {
             DocsError::Sqlite(format!("failed opening SQLite database read-only: {err}"))
         })?;
         Self::harden_connection(conn, limits)
     }
 
-    /// Open a workspace-confined SQLite file strictly read-only via `WorkspaceBoundary` +
-    /// `ConfinedRoot` magic-header verification + `SQLITE_OPEN_READ_ONLY`.
+    /// Open a workspace-confined SQLite file strictly read-only by loading bounded bytes directly
+    /// through [`ConfinedRoot`] into read-only `deserialize_read_exact` (eliminating symlink
+    /// TOCTOU windows, WAL/shm/journal sidecar opens, and any filesystem write side effects).
     pub fn open_confined(
         workspace_root: &Path,
         relative_path: &RelativeResourcePath,
         limits: SqliteLimits,
     ) -> Result<Self, DocsError> {
-        Self::open_confined_with_max_file_bytes(workspace_root, relative_path, limits, None)
+        Self::open_confined_with_max_file_bytes(
+            workspace_root,
+            relative_path,
+            limits,
+            HARD_MAX_INPUT_BYTES,
+            None,
+        )
     }
 
     pub(crate) fn open_confined_with_max_file_bytes(
         workspace_root: &Path,
         relative_path: &RelativeResourcePath,
         limits: SqliteLimits,
+        max_file_bytes: usize,
         grant_max_file_bytes: Option<u64>,
     ) -> Result<Self, DocsError> {
+        let capped_max = max_file_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
+        let effective_max = grant_max_file_bytes
+            .and_then(|limit| usize::try_from(limit).ok())
+            .map_or(capped_max, |limit| capped_max.min(limit))
+            .max(1);
         let confined = ConfinedRoot::open(workspace_root)?;
-        let header =
-            confined.read_file_bounded(relative_path.as_str(), SQLITE_HEADER_MAGIC.len())?;
+        let read = confined.read_file_bounded(relative_path.as_str(), effective_max)?;
         if let Some(limit) = grant_max_file_bytes {
-            if header.total_size_bytes > limit {
+            if read.total_size_bytes > limit {
                 return Err(DocsError::CapabilityDenied(format!(
                     "SQLite file `{}` ({} bytes) exceeds granted fs_read max_read_bytes limit ({limit} bytes)",
                     relative_path.as_str(),
-                    header.total_size_bytes
+                    read.total_size_bytes
                 )));
             }
         }
-        if !looks_like_sqlite_header(&header.bytes) {
+        if read.truncated {
+            return Err(DocsError::LimitExceeded(format!(
+                "SQLite file `{}` exceeds maximum allowed size ({capped_max} bytes)",
+                relative_path.as_str()
+            )));
+        }
+        if !looks_like_sqlite_header(&read.bytes) {
             return Err(DocsError::UnsupportedFormat(format!(
                 "file `{}` is not a valid SQLite 3 database",
                 relative_path.as_str()
             )));
         }
-        let abs_path = resolve_confined_file_path(workspace_root, relative_path)?;
-        Self::open_readonly_file(&abs_path, limits)
+        validate_confined_sqlite_sidecars(&confined, relative_path)?;
+        let label = format!("file `{}`", relative_path.as_str());
+        validate_sqlite_image_header(&read.bytes, &label)?;
+        Self::from_bytes_readonly(&read.bytes, limits)
     }
 
     /// Load a bounded SQLite database image from in-memory bytes strictly read-only
     /// (`deserialize_read_exact(..., read_only = true)` + `PRAGMA query_only = ON`).
     pub fn from_bytes_readonly(bytes: &[u8], limits: SqliteLimits) -> Result<Self, DocsError> {
-        if !looks_like_sqlite_header(bytes) {
-            return Err(DocsError::UnsupportedFormat(
-                "input bytes are not a valid SQLite 3 database".to_owned(),
-            ));
-        }
+        validate_sqlite_image_header(bytes, "input bytes")?;
         let mut conn = Connection::open_in_memory().map_err(|err| {
             DocsError::Sqlite(format!("failed creating in-memory SQLite handle: {err}"))
         })?;
@@ -241,7 +268,13 @@ impl SqliteInspector {
     }
 
     fn install_progress_guard(&mut self, cancel: CancelSignal) -> Result<Instant, DocsError> {
-        let deadline = Instant::now() + self.limits.timeout;
+        let deadline = Instant::now()
+            .checked_add(self.limits.timeout)
+            .ok_or_else(|| {
+                DocsError::InvalidInput(
+                    "SQLite query timeout overflows monotonic clock range".to_owned(),
+                )
+            })?;
         self.conn
             .progress_handler(
                 PROGRESS_HANDLER_STEPS,
@@ -620,8 +653,8 @@ impl Tool for ReadSqliteTool {
                 "additionalProperties": false,
                 "required": ["path"],
                 "properties": {
-                    "root_handle": { "type": "string", "description": "Optional workspace root handle (defaults to \"workspace\")." },
-                    "path": { "type": "string", "description": "Workspace-relative path to the SQLite database." },
+                    "root_handle": { "type": "string", "minLength": 1, "description": "Optional workspace root handle (defaults to \"workspace\")." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the SQLite database." },
                     "action": { "type": "string", "enum": ["tables", "schema", "query"], "description": "Action to perform (defaults from `sql` or `table`, else \"tables\")." },
                     "table": { "type": "string", "description": "Table name for action=\"schema\"." },
                     "sql": { "type": "string", "description": "Strictly read-only SELECT/WITH/VALUES query for action=\"query\"." },
@@ -639,6 +672,25 @@ impl Tool for ReadSqliteTool {
         }
     }
 
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input: ReadSqliteInput = serde_json::from_value(arguments.clone()).map_err(|err| {
+            SdkError::InvalidArgument(format!("invalid read_sqlite input: {err}"))
+        })?;
+        let root_handle = resolve_root_handle(input.root_handle)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_SQLITE_TOOL_ID)?;
+        let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
+        Ok(single_file_fs_read_capabilities(
+            self.config.workspace_root.as_deref(),
+            root_handle,
+            relative_path,
+            max_input,
+        )?)
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        invocation_read_footprint(arguments)
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -649,7 +701,7 @@ impl Tool for ReadSqliteTool {
                 SdkError::InvalidArgument(format!("invalid read_sqlite input: {err}"))
             })?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let relative_path = RelativeResourcePath::parse(&input.path)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_SQLITE_TOOL_ID)?;
         let max_output = clamp_byte_limit(
             input.max_output_bytes,
             self.config.limits.max_result_bytes,
@@ -719,14 +771,16 @@ impl Tool for ReadSqliteTool {
 
         let source = if let Some(ref workspace_root) = self.config.workspace_root {
             validate_workspace_root_handle(&root_handle)?;
+            let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
             let budget = resolve_authorized_read_budget(
                 &invocation,
                 &root_handle,
                 &relative_path,
-                self.config.max_input_bytes,
+                max_input,
             )?;
             SqliteSource::Confined {
                 workspace_root: workspace_root.clone(),
+                max_file_bytes: max_input,
                 grant_max_file_bytes: budget.grant_limit_bytes,
             }
         } else {
@@ -754,11 +808,13 @@ impl Tool for ReadSqliteTool {
             let mut inspector = match source {
                 SqliteSource::Confined {
                     workspace_root,
+                    max_file_bytes,
                     grant_max_file_bytes,
                 } => SqliteInspector::open_confined_with_max_file_bytes(
                     &workspace_root,
                     &path_for_worker,
                     limits,
+                    max_file_bytes,
                     grant_max_file_bytes,
                 )?,
                 SqliteSource::InMemory(bytes) => {
@@ -788,6 +844,7 @@ impl Tool for ReadSqliteTool {
 enum SqliteSource {
     Confined {
         workspace_root: PathBuf,
+        max_file_bytes: usize,
         grant_max_file_bytes: Option<u64>,
     },
     InMemory(Vec<u8>),

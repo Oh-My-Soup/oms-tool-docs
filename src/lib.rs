@@ -14,8 +14,9 @@
 //! - **Zip-Slip & Decompression-Bomb Protection (`CS-37`)**: Archive and OOXML readers reject
 //!   `..` traversal, absolute paths, drive prefixes, backslashes, symlinks/hardlinks/devices,
 //!   excessive uncompressed sizes, entry counts, and excessive compression ratios.
-//! - **Multi-Layered Read-Only SQLite (`CS-34`)**: `SQLITE_OPEN_READ_ONLY` (without URI flags)
-//!   or read-only `deserialize_read_exact`, `PRAGMA query_only = ON`, `PRAGMA trusted_schema = OFF`,
+//! - **Multi-Layered Read-Only SQLite (`CS-34`)**: `ConfinedRoot` bounded reads into read-only
+//!   `deserialize_read_exact` (or `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW` with WAL/sidecar
+//!   rejection for direct file opens), `PRAGMA query_only = ON`, `PRAGMA trusted_schema = OFF`,
 //!   `SQLITE_LIMIT_ATTACHED = 0`, fail-closed SQLite authorizer callback, pre-execution SQL
 //!   tokenizer, `Statement::readonly()`, and `progress_handler` timeout/cancellation guards.
 
@@ -82,8 +83,8 @@ pub const PUBLISHER_ID: &str = "oms-dev";
 /// Semantic package version of `oms-tool-docs`.
 pub const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Default placeholder root handle advertised in static tool descriptors and manifest.
-pub const DEFAULT_ROOT_HANDLE: &str = "workspace-root";
+/// Default root handle advertised in static tool descriptors and manifest.
+pub const DEFAULT_ROOT_HANDLE: &str = "workspace";
 
 /// Default root handle applied when tool callers omit `root_handle` at invocation time.
 pub const IMPLICIT_WORKSPACE_ROOT_HANDLE: &str = "workspace";
@@ -118,7 +119,7 @@ pub fn build_rpc_server() -> RpcToolServer {
 }
 
 /// Build an [`RpcToolServer`] bound to an explicit handle-confined local `workspace_root`
-/// directory (using `SQLITE_OPEN_READ_ONLY` on disk for `read_sqlite` and `ConfinedRoot` reads).
+/// directory (using handle-confined `ConfinedRoot` bounded reads and read-only SQLite snapshots).
 pub fn build_rpc_server_with_workspace(workspace_root: impl Into<PathBuf>) -> RpcToolServer {
     let root = workspace_root.into();
     let limits = WireLimits::default();

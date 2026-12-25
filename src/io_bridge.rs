@@ -2,15 +2,15 @@
 //!
 //! Never opens ambient filesystem paths: every read either routes through `oms_sdk::HostCapProxy`
 //! with lexically validated [`RelativeResourcePath`] and live fencing epochs, or resolves strictly
-//! beneath an explicitly configured [`ConfinedRoot`] / [`WorkspaceBoundary`].
+//! beneath an explicitly configured [`ConfinedRoot`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use oms_contracts::{
     CapabilityEpoch, CapabilitySpec, ConflictFootprint, FsConstraints, LeaseEpoch, PolicyEpoch,
     RelativeResourcePath, ResourceHandleId, ToolInvocation,
 };
-use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary};
+use oms_platform_fs_safe::ConfinedRoot;
 use oms_sdk::{
     CancelSignal, HostFsReadRequest, SdkError, ToolExecutionContext, fs_grant::authorize_fs_read,
 };
@@ -20,6 +20,9 @@ use crate::{
     bounds::{BROKER_READ_CHUNK_BYTES, HARD_MAX_INPUT_BYTES},
     error::DocsError,
 };
+
+/// Legacy manifest placeholder name accepted as an alias for the bound local workspace root.
+const LEGACY_WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
 /// Effective read byte budget after intersecting tool limits with any granted `FsRead`
 /// capabilities (`R13`).
@@ -64,12 +67,27 @@ pub(crate) fn resolve_root_handle(raw: Option<String>) -> Result<ResourceHandleI
     Ok(ResourceHandleId::new(handle)?)
 }
 
+/// Parse a non-empty workspace-relative file path, rejecting empty/root paths upfront (`R13`).
+pub(crate) fn parse_non_root_relative_path(
+    raw: &str,
+    tool_id: &str,
+) -> Result<RelativeResourcePath, DocsError> {
+    let relative_path = RelativeResourcePath::parse(raw)?;
+    if relative_path.is_root() {
+        return Err(DocsError::InvalidInput(format!(
+            "{tool_id} requires a non-empty relative file path"
+        )));
+    }
+    Ok(relative_path)
+}
+
 /// Fail closed when `workspace_root` mode is invoked with an unbound `root_handle` (`R13`).
 pub(crate) fn validate_workspace_root_handle(
     root_handle: &ResourceHandleId,
 ) -> Result<(), DocsError> {
     if root_handle.as_str() == IMPLICIT_WORKSPACE_ROOT_HANDLE
         || root_handle.as_str() == DEFAULT_ROOT_HANDLE
+        || root_handle.as_str() == LEGACY_WORKSPACE_ROOT_HANDLE
     {
         Ok(())
     } else {
@@ -106,11 +124,12 @@ pub(crate) fn default_fs_read_capabilities(max_read_bytes: usize) -> Vec<Capabil
     let Ok(root_handle) = ResourceHandleId::new(DEFAULT_ROOT_HANDLE) else {
         return Vec::new();
     };
+    let capped = max_read_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
     vec![CapabilitySpec::FsRead {
         root_handle,
         subpath: None,
         constraints: FsConstraints {
-            max_read_bytes: u64::try_from(max_read_bytes).ok(),
+            max_read_bytes: u64::try_from(capped).ok(),
             allow_list_dir: false,
             allow_subdirectories: true,
             allowed_extensions: Vec::new(),
@@ -118,11 +137,56 @@ pub(crate) fn default_fs_read_capabilities(max_read_bytes: usize) -> Vec<Capabil
     }]
 }
 
+/// Build the per-invocation read-only `FsRead` capability spec scoped to a single validated file
+/// path beneath `root_handle` (`R13`/`R16`).
+pub(crate) fn single_file_fs_read_capabilities(
+    workspace_root: Option<&Path>,
+    root_handle: ResourceHandleId,
+    relative_path: RelativeResourcePath,
+    max_read_bytes: usize,
+) -> Result<Vec<CapabilitySpec>, DocsError> {
+    if relative_path.is_root() {
+        return Err(DocsError::InvalidInput(
+            "file reader tool requires a non-empty relative file path".to_owned(),
+        ));
+    }
+    if workspace_root.is_some() {
+        validate_workspace_root_handle(&root_handle)?;
+    }
+    let capped = max_read_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
+    Ok(vec![CapabilitySpec::FsRead {
+        root_handle,
+        subpath: Some(relative_path),
+        constraints: FsConstraints {
+            max_read_bytes: u64::try_from(capped).ok(),
+            allow_list_dir: false,
+            allow_subdirectories: false,
+            allowed_extensions: Vec::new(),
+        },
+    }])
+}
+
 /// Build the static read-only conflict footprint for workspace reader tools.
 pub(crate) fn default_workspace_read_footprint() -> Option<ConflictFootprint> {
     let root_handle = ResourceHandleId::new(DEFAULT_ROOT_HANDLE).ok()?;
     Some(ConflictFootprint {
         read_resources: vec![root_handle],
+        ..ConflictFootprint::default()
+    })
+}
+
+/// Build the per-invocation read-only conflict footprint resolved from caller arguments.
+pub(crate) fn invocation_read_footprint(
+    arguments: &serde_json::Value,
+) -> Option<ConflictFootprint> {
+    let raw_handle = match arguments.get("root_handle") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(handle)) => Some(handle.clone()),
+        Some(_) => return None,
+    };
+    let resolved = resolve_root_handle(raw_handle).ok()?;
+    Some(ConflictFootprint {
+        read_resources: vec![resolved],
         ..ConflictFootprint::default()
     })
 }
@@ -135,6 +199,11 @@ pub(crate) fn resolve_authorized_read_budget(
     relative_path: &RelativeResourcePath,
     requested_max_bytes: usize,
 ) -> Result<AuthorizedReadBudget, DocsError> {
+    if relative_path.is_root() {
+        return Err(DocsError::InvalidInput(
+            "relative file path must not be empty".to_owned(),
+        ));
+    }
     let capped_requested = requested_max_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
     if invocation.granted_capabilities.is_empty() {
         return Ok(AuthorizedReadBudget {
@@ -448,18 +517,4 @@ async fn read_file_range_via_broker(
         total_size,
         truncated,
     })
-}
-
-/// Resolve and confine a workspace-relative path beneath `workspace_root`, rejecting traversal,
-/// symlinks escaping the root, and non-regular files.
-pub(crate) fn resolve_confined_file_path(
-    workspace_root: &Path,
-    relative_path: &RelativeResourcePath,
-) -> Result<PathBuf, DocsError> {
-    let boundary = WorkspaceBoundary::new(workspace_root)?;
-    let contained = boundary.resolve(Path::new(relative_path.as_str()))?;
-    // Also verify via ConfinedRoot handle that no symlink component or FIFO/device is opened.
-    let confined = ConfinedRoot::open(workspace_root)?;
-    let _verified_handle = confined.open_file_readonly(relative_path.as_str())?;
-    Ok(contained.absolute)
 }

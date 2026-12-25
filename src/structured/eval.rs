@@ -805,7 +805,8 @@ fn eval_builtin(
             let needles = eval_expr(needle_expr, input, budget)?;
             let mut out = Vec::new();
             for needle in &needles {
-                push_bounded(&mut out, budget.make_bool(json_contains(input, needle))?)?;
+                let matched = json_contains(input, needle, budget)?;
+                push_bounded(&mut out, budget.make_bool(matched)?)?;
             }
             Ok(out)
         }
@@ -931,15 +932,40 @@ fn eval_add(input: &Value, budget: &mut EvalBudget) -> Result<Vec<Value>, DocsEr
     }
 }
 
-fn json_contains(haystack: &Value, needle: &Value) -> bool {
+fn json_contains(
+    haystack: &Value,
+    needle: &Value,
+    budget: &mut EvalBudget,
+) -> Result<bool, DocsError> {
+    budget.tick()?;
     match (haystack, needle) {
-        (Value::String(text), Value::String(sub)) => text.contains(sub.as_str()),
-        (Value::Array(arr), Value::Array(needles)) => needles
-            .iter()
-            .all(|sub| arr.iter().any(|item| json_contains(item, sub))),
-        (Value::Object(map), Value::Object(needles)) => needles
-            .iter()
-            .all(|(key, sub)| map.get(key).is_some_and(|val| json_contains(val, sub))),
-        _ => haystack == needle,
+        (Value::String(text), Value::String(sub)) => Ok(text.contains(sub.as_str())),
+        (Value::Array(arr), Value::Array(needles)) => {
+            for sub in needles {
+                let mut matched = false;
+                for item in arr {
+                    if json_contains(item, sub, budget)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Object(map), Value::Object(needles)) => {
+            for (key, sub) in needles {
+                let Some(val) = map.get(key) else {
+                    return Ok(false);
+                };
+                if !json_contains(val, sub, budget)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(haystack == needle),
     }
 }

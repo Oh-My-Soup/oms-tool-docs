@@ -380,6 +380,31 @@ fn webm_ebml_explicit_eight_byte_vint_segment_size_decodes_exact_length() {
 }
 
 #[test]
+fn webm_ebml_overflowing_duration_product_omits_non_finite_duration() {
+    for (scale_ns, raw_duration) in [
+        (u64::MAX, f64::MAX),
+        (1_000_000_000_u64, f64::MAX),
+        (1_000_000_u64, f64::INFINITY),
+        (1_000_000_u64, f64::NAN),
+    ] {
+        let doctype = ebml_elem(&[0x42, 0x82], b"webm");
+        let ebml_hdr = ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &doctype);
+        let ts_scale = ebml_elem(&[0x2a, 0xd7, 0xb1], &scale_ns.to_be_bytes());
+        let duration = ebml_elem(&[0x44, 0x89], &raw_duration.to_be_bytes());
+        let info = ebml_elem(&[0x15, 0x49, 0xa9, 0x66], &[ts_scale, duration].concat());
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &info);
+        let webm = [ebml_hdr, segment].concat();
+
+        let meta = MediaMetaInspector::inspect_bytes(&webm, None).unwrap();
+        assert_eq!(meta.container, MediaContainerKind::Webm);
+        assert_eq!(
+            meta.duration_seconds, None,
+            "expected None for non-finite duration (scale={scale_ns}, raw={raw_duration})"
+        );
+    }
+}
+
+#[test]
 fn png_jpeg_webp_and_gif_headers_extract_dimensions_and_color_space() {
     // PNG 640x480 8-bit RGBA
     let mut png = Vec::new();

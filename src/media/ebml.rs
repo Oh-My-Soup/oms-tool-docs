@@ -197,8 +197,14 @@ pub(crate) fn parse_ebml_metadata(
             let scale_high = u32::try_from(state.timestamp_scale_ns >> 32).unwrap_or(0);
             let scale_low = u32::try_from(state.timestamp_scale_ns & 0xffff_ffff).unwrap_or(0);
             let scale_f64 = f64::from(scale_high).mul_add(4_294_967_296.0, f64::from(scale_low));
-            let secs = dur * scale_f64 / 1_000_000_000.0;
-            Some((secs * 1000.0).round() / 1000.0)
+            let secs = dur * (scale_f64 / 1_000_000_000.0);
+            if secs.is_finite() {
+                let rounded = (secs * 1000.0).round() / 1000.0;
+                if rounded.is_finite() {
+                    return Some(rounded);
+                }
+            }
+            None
         } else {
             None
         }

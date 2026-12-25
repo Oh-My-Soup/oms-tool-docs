@@ -192,7 +192,7 @@ fn embedded_module_manifest_parses_and_is_host_compatible() {
     assert!(matches!(
         &caps[0],
         CapabilitySpec::FsRead { root_handle, .. }
-            if root_handle == &ResourceHandleId::new("workspace-root").unwrap()
+            if root_handle == &ResourceHandleId::new("workspace").unwrap()
     ));
 
     let limits = WireLimits::default();
@@ -680,4 +680,227 @@ fn extensionless_files_named_after_format_fall_through_to_magic_bytes() {
     let parsed = MarkitReader::new().read_bytes("csv", &pdf_bytes).unwrap();
     assert_eq!(parsed.format, DocumentFormat::Pdf);
     assert!(parsed.markdown.contains("Alpha page summary"));
+}
+
+fn build_stored_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn docx_deeply_nested_inline_xml_fails_closed_without_stack_overflow() {
+    // Craft a ~1 MiB uncompressed (1x) DOCX with 60,000 nested `<w:r>` inline tags.
+    let nesting = 60_000_usize;
+    let mut doc_xml = String::with_capacity(nesting * 11 + 256);
+    doc_xml.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+         <w:body><w:p>",
+    );
+    for _ in 0..nesting {
+        doc_xml.push_str("<w:r>");
+    }
+    doc_xml.push_str("<w:t>deep</w:t>");
+    for _ in 0..nesting {
+        doc_xml.push_str("</w:r>");
+    }
+    doc_xml.push_str("</w:p></w:body></w:document>");
+
+    let docx_bytes = build_stored_zip_bytes(&[("word/document.xml", doc_xml.as_bytes())]);
+    let err = MarkitReader::new()
+        .read_bytes("nested.docx", &docx_bytes)
+        .unwrap_err();
+    assert!(
+        matches!(err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for deeply nested DOCX XML, got {err}"
+    );
+}
+
+#[test]
+fn xlsx_nested_shared_string_elements_do_not_amplify_memory_and_enforce_entry_cap() {
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData>
+</worksheet>"#;
+
+    // 1. 4,000 nested `<si>` tags wrapping one 64 KiB `<t>` payload (~100 KiB stored XML).
+    // Naive `sst_doc.descendants()` would allocate 4,000 * 64 KiB = 256 MiB.
+    let nested_depth = 4_000_usize;
+    let payload = "X".repeat(64 * 1024);
+    let mut nested_sst = String::with_capacity(nested_depth * 9 + payload.len() + 128);
+    nested_sst.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    );
+    for _ in 0..nested_depth {
+        nested_sst.push_str("<si>");
+    }
+    nested_sst.push_str("<t>");
+    nested_sst.push_str(&payload);
+    nested_sst.push_str("</t>");
+    for _ in 0..nested_depth {
+        nested_sst.push_str("</si>");
+    }
+    nested_sst.push_str("</sst>");
+
+    let nested_xlsx = build_stored_zip_bytes(&[
+        ("xl/sharedStrings.xml", nested_sst.as_bytes()),
+        ("xl/workbook.xml", workbook_xml),
+        ("xl/_rels/workbook.xml.rels", rels_xml),
+        ("xl/worksheets/sheet1.xml", sheet_xml),
+    ]);
+    let opts = MarkitOptions {
+        max_output_bytes: 1_024,
+        ..MarkitOptions::default()
+    };
+    let doc = MarkitReader::with_options(opts)
+        .read_bytes("nested-sst.xlsx", &nested_xlsx)
+        .unwrap();
+    assert_eq!(doc.format, DocumentFormat::Xlsx);
+    assert!(doc.truncated);
+    assert!(doc.markdown.len() <= 1_024);
+
+    // 2. Over 100,000 direct `<si/>` entries in a stored sharedStrings.xml must fail closed.
+    let mut flood_sst = String::with_capacity(100_005 * 5 + 128);
+    flood_sst.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    );
+    for _ in 0..100_005 {
+        flood_sst.push_str("<si/>");
+    }
+    flood_sst.push_str("</sst>");
+
+    let flood_xlsx = build_stored_zip_bytes(&[
+        ("xl/sharedStrings.xml", flood_sst.as_bytes()),
+        ("xl/workbook.xml", workbook_xml),
+        ("xl/_rels/workbook.xml.rels", rels_xml),
+        ("xl/worksheets/sheet1.xml", sheet_xml),
+    ]);
+    let flood_err = MarkitReader::new()
+        .read_bytes("flood-sst.xlsx", &flood_xlsx)
+        .unwrap_err();
+    assert!(
+        matches!(flood_err, DocsError::LimitExceeded(_)),
+        "expected LimitExceeded for shared-string count flood, got {flood_err}"
+    );
+}
+
+#[test]
+fn html_docx_and_pptx_wide_sparse_tables_truncate_within_output_budget_without_quadratic_oom() {
+    let opts = MarkitOptions {
+        max_output_bytes: 4_096,
+        ..MarkitOptions::default()
+    };
+    let reader = MarkitReader::with_options(opts);
+
+    // 1. HTML: 1 wide row (1,000 cols) + 15,000 1-cell rows (forward) AND reverse order.
+    for wide_first in [true, false] {
+        let mut html = String::from("<!doctype html><html><body><table>");
+        let wide_row = format!("<tr>{}</tr>", "<td>c</td>".repeat(1_000));
+        let narrow_rows = "<tr><td>x</td></tr>".repeat(15_000);
+        if wide_first {
+            html.push_str(&wide_row);
+            html.push_str(&narrow_rows);
+        } else {
+            html.push_str(&narrow_rows);
+            html.push_str(&wide_row);
+        }
+        html.push_str("</table></body></html>");
+        assert!(html.len() < 1024 * 1024);
+
+        let doc = reader.read_bytes("wide.html", html.as_bytes()).unwrap();
+        assert_eq!(doc.format, DocumentFormat::Html);
+        assert!(doc.truncated);
+        assert!(doc.markdown.len() <= opts.max_output_bytes);
+    }
+
+    // 2. Stored DOCX: 1 wide row (800 cols) + 10,000 1-cell rows (both orderings).
+    for wide_first in [true, false] {
+        let wide_tr = format!(
+            "<w:tr>{}</w:tr>",
+            "<w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc>".repeat(800)
+        );
+        let narrow_trs =
+            "<w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr>".repeat(10_000);
+        let mut docx_xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+             <w:body><w:tbl>",
+        );
+        if wide_first {
+            docx_xml.push_str(&wide_tr);
+            docx_xml.push_str(&narrow_trs);
+        } else {
+            docx_xml.push_str(&narrow_trs);
+            docx_xml.push_str(&wide_tr);
+        }
+        docx_xml.push_str("</w:tbl></w:body></w:document>");
+        assert!(docx_xml.len() < 1024 * 1024);
+
+        let docx_bytes = build_stored_zip_bytes(&[("word/document.xml", docx_xml.as_bytes())]);
+        let doc = reader.read_bytes("wide.docx", &docx_bytes).unwrap();
+        assert_eq!(doc.format, DocumentFormat::Docx);
+        assert!(doc.truncated);
+        assert!(doc.markdown.len() <= opts.max_output_bytes);
+    }
+
+    // 3. Stored PPTX: 1 wide row (800 cols) + 10,000 1-cell rows (both orderings).
+    let pres_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+
+    for wide_first in [true, false] {
+        let wide_tr = format!("<a:tr>{}</a:tr>", "<a:tc><a:t>c</a:t></a:tc>".repeat(800));
+        let narrow_trs = "<a:tr><a:tc><a:t>x</a:t></a:tc></a:tr>".repeat(10_000);
+        let mut slide_xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+               xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+             <p:cSld><p:spTree><p:graphicFrame><a:tbl>",
+        );
+        if wide_first {
+            slide_xml.push_str(&wide_tr);
+            slide_xml.push_str(&narrow_trs);
+        } else {
+            slide_xml.push_str(&narrow_trs);
+            slide_xml.push_str(&wide_tr);
+        }
+        slide_xml.push_str("</a:tbl></p:graphicFrame></p:spTree></p:cSld></p:sld>");
+        assert!(slide_xml.len() < 1024 * 1024);
+
+        let pptx_bytes = build_stored_zip_bytes(&[
+            ("ppt/presentation.xml", pres_xml),
+            ("ppt/_rels/presentation.xml.rels", rels_xml),
+            ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ]);
+        let doc = reader.read_bytes("wide.pptx", &pptx_bytes).unwrap();
+        assert_eq!(doc.format, DocumentFormat::Pptx);
+        assert!(doc.truncated);
+        assert!(doc.markdown.len() <= opts.max_output_bytes);
+    }
 }

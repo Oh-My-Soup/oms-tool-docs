@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ContentBlock, MountMode, RelativeResourcePath, SchedulingClass,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, SchedulingClass,
     SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
@@ -23,8 +23,9 @@ use crate::{
     bounds::{DEFAULT_MAX_MEDIA_READ_BYTES, MediaContainerKind},
     error::DocsError,
     io_bridge::{
-        default_fs_read_capabilities, default_workspace_read_footprint, read_file_window,
-        resolve_root_handle, run_blocking,
+        default_fs_read_capabilities, default_workspace_read_footprint, invocation_read_footprint,
+        parse_non_root_relative_path, read_file_window, resolve_root_handle, run_blocking,
+        single_file_fs_read_capabilities,
     },
 };
 
@@ -298,8 +299,8 @@ impl Tool for ReadMediaMetaTool {
                 "additionalProperties": false,
                 "required": ["path"],
                 "properties": {
-                    "root_handle": { "type": "string", "description": "Optional workspace root handle (defaults to \"workspace\")." },
-                    "path": { "type": "string", "description": "Workspace-relative path to the media file." },
+                    "root_handle": { "type": "string", "minLength": 1, "description": "Optional workspace root handle (defaults to \"workspace\")." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the media file." },
                     "max_read_bytes": { "type": "integer", "minimum": 64, "maximum": HARD_MAX_MEDIA_READ_BYTES, "description": "Maximum header bytes read per window." }
                 }
             }),
@@ -312,6 +313,32 @@ impl Tool for ReadMediaMetaTool {
         }
     }
 
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input: ReadMediaMetaInput =
+            serde_json::from_value(arguments.clone()).map_err(|err| {
+                SdkError::InvalidArgument(format!("invalid {} input: {err}", self.config.tool_id))
+            })?;
+        let root_handle = resolve_root_handle(input.root_handle)?;
+        let relative_path = parse_non_root_relative_path(&input.path, &self.config.tool_id)?;
+        let window_bytes = input
+            .max_read_bytes
+            .unwrap_or(self.config.max_read_bytes)
+            .clamp(64, HARD_MAX_MEDIA_READ_BYTES);
+        Ok(single_file_fs_read_capabilities(
+            self.config.workspace_root.as_deref(),
+            root_handle,
+            relative_path,
+            window_bytes,
+        )?)
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        invocation_read_footprint(arguments)
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -319,10 +346,10 @@ impl Tool for ReadMediaMetaTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: ReadMediaMetaInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|err| {
-            SdkError::InvalidArgument(format!("invalid read_media_meta input: {err}"))
+            SdkError::InvalidArgument(format!("invalid {} input: {err}", self.config.tool_id))
         })?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let relative_path = RelativeResourcePath::parse(&input.path)?;
+        let relative_path = parse_non_root_relative_path(&input.path, &self.config.tool_id)?;
         let window_bytes = input
             .max_read_bytes
             .unwrap_or(self.config.max_read_bytes)

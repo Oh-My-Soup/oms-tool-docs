@@ -514,3 +514,221 @@ async fn sqlite_tool_respects_narrow_fs_read_grant_workspace_root_handle_and_can
 
     workspace.close().unwrap();
 }
+
+fn create_wal_sample_db(db_path: &Path) {
+    let conn = Connection::open(db_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    conn.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO items (id, name) VALUES (1, 'wal-row');",
+    )
+    .unwrap();
+    drop(conn);
+}
+
+#[tokio::test]
+async fn sqlite_confined_and_direct_readers_reject_wal_mode_databases_without_filesystem_writes() {
+    let workspace = TempDir::new().unwrap();
+    let db_path = workspace.path().join("walmode.sqlite");
+    create_wal_sample_db(&db_path);
+
+    let wal_path = workspace.path().join("walmode.sqlite-wal");
+    let shm_path = workspace.path().join("walmode.sqlite-shm");
+    // Clean close checkpoints and removes sidecars while leaving header bytes 18..20 == [2, 2].
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+    let db_bytes = fs::read(&db_path).unwrap();
+    assert_eq!(&db_bytes[18..20], &[2, 2]);
+
+    // 1. `SqliteInspector::open_confined` fails closed and creates zero sidecar files.
+    let confined_err = SqliteInspector::open_confined(
+        workspace.path(),
+        &RelativeResourcePath::parse("walmode.sqlite").unwrap(),
+        SqliteLimits::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(confined_err, DocsError::SqlitePolicyViolation(_)),
+        "expected SqlitePolicyViolation for WAL DB in open_confined, got {confined_err}"
+    );
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+
+    // 2. `SqliteInspector::open_readonly_file` fails closed and creates zero sidecar files.
+    let direct_err = SqliteInspector::open_readonly_file(&db_path, SqliteLimits::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(direct_err, DocsError::SqlitePolicyViolation(_)),
+        "expected SqlitePolicyViolation for WAL DB in open_readonly_file, got {direct_err}"
+    );
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+
+    // 3. `SqliteInspector::from_bytes_readonly` rejects WAL header bytes upfront.
+    let mem_err = SqliteInspector::from_bytes_readonly(&db_bytes, SqliteLimits::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(mem_err, DocsError::SqlitePolicyViolation(_)),
+        "expected SqlitePolicyViolation for WAL bytes, got {mem_err}"
+    );
+
+    // 4. `ReadSqliteTool` in `workspace_root` mode fails closed without creating sidecars.
+    let tool = ReadSqliteTool::new().with_workspace_root(workspace.path());
+    let deny_proxy: Arc<dyn HostCapProxy> = Arc::new(oms_sdk::DenyAllHostCapProxy::new("local"));
+    let tool_err = tool
+        .execute(
+            make_invocation(serde_json::json!({ "path": "walmode.sqlite" })),
+            make_ctx(deny_proxy),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(tool_err, SdkError::InvalidArgument(_)));
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+
+    workspace.close().unwrap();
+}
+
+#[test]
+fn sqlite_confined_and_direct_readers_reject_regular_wal_shm_and_journal_sidecars() {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let workspace = TempDir::new().unwrap();
+        let db_path = workspace.path().join("rollback.sqlite");
+        create_sample_db(&db_path);
+        let sidecar_path = workspace.path().join(format!("rollback.sqlite{suffix}"));
+        fs::write(&sidecar_path, b"sidecar-bytes").unwrap();
+
+        let confined_err = SqliteInspector::open_confined(
+            workspace.path(),
+            &RelativeResourcePath::parse("rollback.sqlite").unwrap(),
+            SqliteLimits::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(confined_err, DocsError::SqlitePolicyViolation(_)),
+            "expected SqlitePolicyViolation for `{suffix}` sidecar in open_confined, got {confined_err}"
+        );
+
+        let direct_err = SqliteInspector::open_readonly_file(&db_path, SqliteLimits::default())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(direct_err, DocsError::SqlitePolicyViolation(_)),
+            "expected SqlitePolicyViolation for `{suffix}` sidecar in open_readonly_file, got {direct_err}"
+        );
+
+        workspace.close().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_confined_and_direct_readers_reject_symlink_database_and_sidecars() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    let outside_db = outside.path().join("outside.sqlite");
+    create_sample_db(&outside_db);
+    let outside_secret = outside.path().join("secret.dat");
+    fs::write(&outside_secret, b"do-not-modify").unwrap();
+    let outside_dangling = outside.path().join("never-create.dat");
+
+    // 1. Direct `open_readonly_file` rejects symlinked main database file.
+    let link_dir = TempDir::new().unwrap();
+    let db_symlink = link_dir.path().join("linked.sqlite");
+    symlink(&outside_db, &db_symlink).unwrap();
+    let direct_link_err = SqliteInspector::open_readonly_file(&db_symlink, SqliteLimits::default())
+        .err()
+        .unwrap();
+    assert!(
+        matches!(direct_link_err, DocsError::PathViolation(_)),
+        "expected PathViolation for symlinked DB in open_readonly_file, got {direct_link_err}"
+    );
+    link_dir.close().unwrap();
+
+    // 2. Symlinked `-wal`, `-shm`, and `-journal` sidecars (pointing to existing and dangling
+    // outside targets) must be rejected without touching or creating any target outside workspace.
+    for is_wal in [false, true] {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            for target in [&outside_secret, &outside_dangling] {
+                let workspace = TempDir::new().unwrap();
+                let db_path = workspace.path().join("app.sqlite");
+                if is_wal {
+                    create_wal_sample_db(&db_path);
+                } else {
+                    create_sample_db(&db_path);
+                }
+                let sidecar_link = workspace.path().join(format!("app.sqlite{suffix}"));
+                symlink(target, &sidecar_link).unwrap();
+
+                let confined_err = SqliteInspector::open_confined(
+                    workspace.path(),
+                    &RelativeResourcePath::parse("app.sqlite").unwrap(),
+                    SqliteLimits::default(),
+                )
+                .err()
+                .unwrap();
+                assert!(
+                    matches!(confined_err, DocsError::PathViolation(_)),
+                    "expected PathViolation for symlink `{suffix}` (wal={is_wal}) in open_confined, got {confined_err}"
+                );
+
+                let direct_err =
+                    SqliteInspector::open_readonly_file(&db_path, SqliteLimits::default())
+                        .err()
+                        .unwrap();
+                assert!(
+                    matches!(direct_err, DocsError::PathViolation(_)),
+                    "expected PathViolation for symlink `{suffix}` (wal={is_wal}) in open_readonly_file, got {direct_err}"
+                );
+
+                workspace.close().unwrap();
+            }
+        }
+    }
+
+    assert_eq!(fs::read(&outside_secret).unwrap(), b"do-not-modify");
+    assert!(!outside_dangling.exists());
+    outside.close().unwrap();
+}
+
+#[test]
+fn sqlite_oversized_timeout_fails_closed_without_panic() {
+    let workspace = TempDir::new().unwrap();
+    let db_path = workspace.path().join("timeout.sqlite");
+    create_sample_db(&db_path);
+
+    let limits = SqliteLimits {
+        timeout: std::time::Duration::MAX,
+        ..SqliteLimits::default()
+    };
+    let mut inspector = SqliteInspector::open_confined(
+        workspace.path(),
+        &RelativeResourcePath::parse("timeout.sqlite").unwrap(),
+        limits,
+    )
+    .unwrap();
+
+    let tables_err = inspector.list_tables(&CancelSignal::never()).unwrap_err();
+    assert!(matches!(tables_err, DocsError::InvalidInput(_)));
+
+    let schema_err = inspector
+        .inspect_table_schema("items", 5, &CancelSignal::never())
+        .unwrap_err();
+    assert!(matches!(schema_err, DocsError::InvalidInput(_)));
+
+    let query_err = inspector
+        .execute_readonly_query("SELECT 1", None, &CancelSignal::never())
+        .unwrap_err();
+    assert!(matches!(query_err, DocsError::InvalidInput(_)));
+
+    drop(inspector);
+    workspace.close().unwrap();
+}

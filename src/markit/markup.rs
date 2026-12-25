@@ -17,6 +17,29 @@ const MAX_TABULAR_COLS: usize = 256;
 /// Maximum HTML tags processed in a single conversion pass (`CS-37`).
 const MAX_HTML_TOKENS: usize = 200_000;
 
+/// Maximum `<title>` metadata bytes buffered during HTML conversion (`CS-37`).
+const MAX_HTML_TITLE_BYTES: usize = 1_024;
+
+fn push_str_bounded(out: &mut String, text: &str, max_bytes: usize) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return true;
+    }
+    if text.len() <= remaining {
+        out.push_str(text);
+        return false;
+    }
+    let mut cut = remaining;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    out.push_str(text.get(..cut).unwrap_or(""));
+    true
+}
+
 /// Decode common named and numeric (`&#...;`, `&#x...;`) HTML entities safely.
 pub fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -112,43 +135,118 @@ fn is_safe_markdown_href(href: &str) -> bool {
         || lower.starts_with("data:"))
 }
 
-fn flush_table(rows: &mut Vec<Vec<String>>, out: &mut String) {
+fn flush_table(rows: &mut Vec<Vec<String>>, out: &mut String, max_output_bytes: usize) -> bool {
     if rows.is_empty() {
-        return;
+        return false;
     }
-    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let raw_col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let col_count = raw_col_count.min(MAX_TABULAR_COLS);
     if col_count == 0 {
         rows.clear();
-        return;
+        return false;
     }
+    let mut truncated = raw_col_count > col_count || rows.len() > MAX_TABULAR_ROWS;
+    let byte_cap = max_output_bytes.saturating_add(1);
     if !out.ends_with("\n\n") && !out.is_empty() {
         out.push_str("\n\n");
     }
-    for (row_idx, row) in rows.iter().enumerate() {
-        let mut cells = Vec::with_capacity(col_count);
-        for col_idx in 0..col_count {
-            let text = row.get(col_idx).map_or_else(String::new, |val| {
-                val.replace('\n', " ").replace('|', "\\|").trim().to_owned()
-            });
-            cells.push(text);
+    for (row_idx, row) in rows.iter().take(MAX_TABULAR_ROWS).enumerate() {
+        if out.len() > max_output_bytes {
+            truncated = true;
+            break;
         }
-        out.push_str("| ");
-        out.push_str(&cells.join(" | "));
-        out.push_str(" |\n");
+        out.push('|');
+        for col_idx in 0..col_count {
+            out.push(' ');
+            if let Some(val) = row.get(col_idx) {
+                let escaped = val.replace('\r', "").replace('\n', " ").replace('|', "\\|");
+                let trimmed = escaped.trim();
+                if push_str_bounded(out, trimmed, byte_cap) {
+                    truncated = true;
+                    break;
+                }
+            }
+            out.push_str(" |");
+            if out.len() > max_output_bytes {
+                truncated = true;
+                break;
+            }
+        }
+        out.push('\n');
+        if out.len() > max_output_bytes {
+            truncated = true;
+            break;
+        }
         if row_idx == 0 {
-            let sep = vec!["---"; col_count].join(" | ");
-            out.push_str("| ");
-            out.push_str(&sep);
-            out.push_str(" |\n");
+            out.push('|');
+            for _ in 0..col_count {
+                out.push_str(" --- |");
+                if out.len() > max_output_bytes {
+                    truncated = true;
+                    break;
+                }
+            }
+            out.push('\n');
+            if out.len() > max_output_bytes {
+                truncated = true;
+                break;
+            }
         }
     }
     out.push('\n');
     rows.clear();
+    truncated
+}
+
+fn finish_html_table_cell(
+    current_cell: &mut Option<String>,
+    current_row: &mut Vec<String>,
+    table_approx_bytes: &mut usize,
+    truncated: &mut bool,
+) {
+    if let Some(cell) = current_cell.take() {
+        if current_row.len() < MAX_TABULAR_COLS {
+            *table_approx_bytes = table_approx_bytes.saturating_add(cell.len().saturating_add(3));
+            current_row.push(cell);
+        } else {
+            *truncated = true;
+        }
+    }
+}
+
+fn finish_html_table_row(
+    current_cell: &mut Option<String>,
+    current_row: &mut Vec<String>,
+    table_rows: &mut Vec<Vec<String>>,
+    table_max_cols: &mut usize,
+    table_approx_bytes: &mut usize,
+    truncated: &mut bool,
+) {
+    finish_html_table_cell(current_cell, current_row, table_approx_bytes, truncated);
+    if current_row.is_empty() {
+        return;
+    }
+    if table_rows.len() >= MAX_TABULAR_ROWS {
+        current_row.clear();
+        *truncated = true;
+        return;
+    }
+    let row = std::mem::take(current_row);
+    *table_max_cols = (*table_max_cols).max(row.len());
+    let padded_empty = table_max_cols.saturating_sub(row.len());
+    *table_approx_bytes = table_approx_bytes
+        .saturating_add(padded_empty.saturating_mul(3))
+        .saturating_add(2);
+    if table_rows.is_empty() {
+        *table_approx_bytes = table_approx_bytes.saturating_add(table_max_cols.saturating_mul(6));
+    }
+    table_rows.push(row);
 }
 
 /// Convert raw HTML bytes into bounded Markdown and optional `<title>` metadata.
 pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> MarkitDocument {
     let html = String::from_utf8_lossy(bytes);
+    let max_render_bytes = options.max_output_bytes.saturating_add(4_096);
     let mut out = String::new();
     let mut title: Option<String> = None;
     let mut title_buf = String::new();
@@ -163,6 +261,8 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut current_cell: Option<String> = None;
+    let mut table_max_cols = 0_usize;
+    let mut table_approx_bytes = 0_usize;
     let mut tokens_seen = 0_usize;
     let mut truncated = false;
 
@@ -170,8 +270,13 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
     let html_len = html.len();
 
     while cursor < html_len {
+        let pending_cell_bytes = current_cell.as_ref().map_or(0, String::len);
         if tokens_seen >= MAX_HTML_TOKENS
-            || out.len() > options.max_output_bytes.saturating_add(4096)
+            || out
+                .len()
+                .saturating_add(table_approx_bytes)
+                .saturating_add(pending_cell_bytes)
+                > max_render_bytes
         {
             truncated = true;
             break;
@@ -272,10 +377,22 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
                     out.push_str("---\n\n");
                 }
                 ("strong" | "b", _) => {
-                    push_inline(&mut out, &mut active_link, &mut current_cell, "**");
+                    truncated |= push_inline(
+                        &mut out,
+                        &mut active_link,
+                        &mut current_cell,
+                        "**",
+                        max_render_bytes,
+                    );
                 }
                 ("em" | "i", _) => {
-                    push_inline(&mut out, &mut active_link, &mut current_cell, "*");
+                    truncated |= push_inline(
+                        &mut out,
+                        &mut active_link,
+                        &mut current_cell,
+                        "*",
+                        max_render_bytes,
+                    );
                 }
                 ("pre", false) => {
                     ensure_blank_line(&mut out);
@@ -291,11 +408,23 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
                 }
                 ("code", false) if !in_pre => {
                     in_code = true;
-                    push_inline(&mut out, &mut active_link, &mut current_cell, "`");
+                    truncated |= push_inline(
+                        &mut out,
+                        &mut active_link,
+                        &mut current_cell,
+                        "`",
+                        max_render_bytes,
+                    );
                 }
                 ("code", true) if !in_pre => {
                     in_code = false;
-                    push_inline(&mut out, &mut active_link, &mut current_cell, "`");
+                    truncated |= push_inline(
+                        &mut out,
+                        &mut active_link,
+                        &mut current_cell,
+                        "`",
+                        max_render_bytes,
+                    );
                 }
                 ("blockquote", false) => {
                     ensure_blank_line(&mut out);
@@ -350,7 +479,13 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
                         } else {
                             format!("[{clean_label}]({href})")
                         };
-                        push_inline(&mut out, &mut None, &mut current_cell, &rendered);
+                        truncated |= push_inline(
+                            &mut out,
+                            &mut None,
+                            &mut current_cell,
+                            &rendered,
+                            max_render_bytes,
+                        );
                     }
                 }
                 ("table", false) => {
@@ -358,35 +493,52 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
                     table_rows.clear();
                     current_row.clear();
                     current_cell = None;
+                    table_max_cols = 0;
+                    table_approx_bytes = 0;
                 }
                 ("table", true) => {
-                    if let Some(cell) = current_cell.take() {
-                        current_row.push(cell);
-                    }
-                    if !current_row.is_empty() {
-                        table_rows.push(std::mem::take(&mut current_row));
-                    }
-                    flush_table(&mut table_rows, &mut out);
+                    finish_html_table_row(
+                        &mut current_cell,
+                        &mut current_row,
+                        &mut table_rows,
+                        &mut table_max_cols,
+                        &mut table_approx_bytes,
+                        &mut truncated,
+                    );
+                    truncated |= flush_table(&mut table_rows, &mut out, max_render_bytes);
+                    table_max_cols = 0;
+                    table_approx_bytes = 0;
                     in_table = false;
                 }
                 ("tr", false) if in_table => {
                     current_row.clear();
+                    current_cell = None;
                 }
                 ("tr", true) if in_table => {
-                    if let Some(cell) = current_cell.take() {
-                        current_row.push(cell);
-                    }
-                    if !current_row.is_empty() {
-                        table_rows.push(std::mem::take(&mut current_row));
-                    }
+                    finish_html_table_row(
+                        &mut current_cell,
+                        &mut current_row,
+                        &mut table_rows,
+                        &mut table_max_cols,
+                        &mut table_approx_bytes,
+                        &mut truncated,
+                    );
                 }
                 ("td" | "th", false) if in_table => {
-                    current_cell = Some(String::new());
+                    if current_row.len() < MAX_TABULAR_COLS {
+                        current_cell = Some(String::new());
+                    } else {
+                        current_cell = None;
+                        truncated = true;
+                    }
                 }
                 ("td" | "th", true) if in_table => {
-                    if let Some(cell) = current_cell.take() {
-                        current_row.push(cell);
-                    }
+                    finish_html_table_cell(
+                        &mut current_cell,
+                        &mut current_row,
+                        &mut table_approx_bytes,
+                        &mut truncated,
+                    );
                 }
                 _ => {}
             }
@@ -401,32 +553,49 @@ pub(crate) fn extract_html_document(bytes: &[u8], options: &MarkitOptions) -> Ma
             continue;
         }
         if in_title {
-            title_buf.push_str(raw_text);
+            let _title_cut = push_str_bounded(&mut title_buf, raw_text, MAX_HTML_TITLE_BYTES);
             continue;
         }
 
         let decoded = decode_html_entities(raw_text);
+        let inline_budget = max_render_bytes
+            .saturating_sub(table_approx_bytes)
+            .saturating_add(1);
         if in_pre || in_code {
-            push_inline(&mut out, &mut active_link, &mut current_cell, &decoded);
+            truncated |= push_inline(
+                &mut out,
+                &mut active_link,
+                &mut current_cell,
+                &decoded,
+                inline_budget,
+            );
         } else {
             let collapsed = collapse_html_whitespace(&decoded);
             if !collapsed.is_empty() {
                 if in_blockquote && out.ends_with('\n') {
                     out.push_str("> ");
                 }
-                push_inline(&mut out, &mut active_link, &mut current_cell, &collapsed);
+                truncated |= push_inline(
+                    &mut out,
+                    &mut active_link,
+                    &mut current_cell,
+                    &collapsed,
+                    inline_budget,
+                );
             }
         }
     }
 
     if in_table {
-        if let Some(cell) = current_cell.take() {
-            current_row.push(cell);
-        }
-        if !current_row.is_empty() {
-            table_rows.push(current_row);
-        }
-        flush_table(&mut table_rows, &mut out);
+        finish_html_table_row(
+            &mut current_cell,
+            &mut current_row,
+            &mut table_rows,
+            &mut table_max_cols,
+            &mut table_approx_bytes,
+            &mut truncated,
+        );
+        truncated |= flush_table(&mut table_rows, &mut out, max_render_bytes);
     }
 
     let cleaned = normalize_markdown_spacing(&out);
@@ -465,13 +634,16 @@ fn push_inline(
     active_link: &mut Option<(String, String)>,
     current_cell: &mut Option<String>,
     text: &str,
-) {
+    max_bytes: usize,
+) -> bool {
     if let Some((_, ref mut label)) = active_link {
-        label.push_str(text);
+        let cap = max_bytes.saturating_sub(out.len()).saturating_add(1);
+        push_str_bounded(label, text, cap)
     } else if let Some(ref mut cell) = current_cell {
-        cell.push_str(text);
+        let cap = max_bytes.saturating_sub(out.len()).saturating_add(1);
+        push_str_bounded(cell, text, cap)
     } else {
-        out.push_str(text);
+        push_str_bounded(out, text, max_bytes.saturating_add(1))
     }
 }
 
@@ -530,12 +702,14 @@ pub(crate) fn extract_delimited_document(
         .has_headers(false)
         .from_reader(bytes);
 
+    let max_render_bytes = options.max_output_bytes.saturating_add(4_096);
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut max_cols = 0_usize;
+    let mut approx_bytes = 0_usize;
     let mut truncated = false;
 
     for record_res in reader.records() {
-        if rows.len() >= MAX_TABULAR_ROWS {
+        if rows.len() >= MAX_TABULAR_ROWS || approx_bytes > max_render_bytes {
             truncated = true;
             break;
         }
@@ -544,39 +718,36 @@ pub(crate) fn extract_delimited_document(
         })?;
         let mut cells = Vec::with_capacity(record.len().min(MAX_TABULAR_COLS));
         for field in record.iter().take(MAX_TABULAR_COLS) {
-            cells.push(
-                field
-                    .replace('\r', "")
-                    .replace('\n', " ")
-                    .replace('|', "\\|")
-                    .trim()
-                    .to_owned(),
-            );
+            let remaining = max_render_bytes
+                .saturating_sub(approx_bytes)
+                .saturating_add(1);
+            let mut bounded_cell = String::new();
+            let cell_cut = push_str_bounded(&mut bounded_cell, field.trim(), remaining);
+            approx_bytes = approx_bytes.saturating_add(bounded_cell.len().saturating_add(3));
+            cells.push(bounded_cell);
+            if cell_cut || approx_bytes > max_render_bytes {
+                truncated = true;
+                break;
+            }
         }
         if record.len() > MAX_TABULAR_COLS {
             truncated = true;
         }
         max_cols = max_cols.max(cells.len());
+        let padded_empty = max_cols.saturating_sub(cells.len());
+        approx_bytes = approx_bytes
+            .saturating_add(padded_empty.saturating_mul(3))
+            .saturating_add(2);
+        if rows.is_empty() {
+            approx_bytes = approx_bytes.saturating_add(max_cols.saturating_mul(6));
+        }
         rows.push(cells);
     }
 
-    let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
-    if max_cols > 0 {
-        for (row_idx, row) in rows.iter().enumerate() {
-            let mut padded = Vec::with_capacity(max_cols);
-            for col_idx in 0..max_cols {
-                padded.push(row.get(col_idx).cloned().unwrap_or_default());
-            }
-            lines.push(format!("| {} |", padded.join(" | ")));
-            if row_idx == 0 {
-                let sep = vec!["---"; max_cols].join(" | ");
-                lines.push(format!("| {sep} |"));
-            }
-        }
-    }
-
-    let joined = lines.join("\n");
-    let (markdown, cut) = truncate_utf8_bounded(joined, options.max_output_bytes);
+    let mut out = String::new();
+    truncated |= flush_table(&mut rows, &mut out, max_render_bytes);
+    let cleaned = out.trim_end().to_owned();
+    let (markdown, cut) = truncate_utf8_bounded(cleaned, options.max_output_bytes);
     Ok(MarkitDocument {
         format,
         markdown,

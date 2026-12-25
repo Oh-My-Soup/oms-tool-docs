@@ -392,3 +392,61 @@ fn optional_postfix_suppresses_query_eval_errors_but_never_swallows_limit_exceed
         "expected `?` to propagate LimitExceeded for node bomb, got {node_err}"
     );
 }
+
+#[test]
+fn yaml_empty_sequence_dashes_enforce_node_and_line_caps() {
+    // 50,005 empty `-` entries stay below MAX_YAML_LINES (65,536) and must hit MAX_YAML_NODES (50,000).
+    let dash_flood = "-\n".repeat(50_005);
+    let node_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &dash_flood).unwrap_err();
+    assert!(
+        matches!(node_err, DocsError::LimitExceeded(ref msg) if msg.contains("node")),
+        "expected YAML node limit error for empty dash flood, got {node_err}"
+    );
+
+    // 70,000 non-empty lines exceed MAX_YAML_LINES before constructing the parsed tree.
+    let line_flood = "-\n".repeat(70_000);
+    let line_err =
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, &line_flood).unwrap_err();
+    assert!(
+        matches!(line_err, DocsError::LimitExceeded(ref msg) if msg.contains("line")),
+        "expected YAML line limit error, got {line_err}"
+    );
+}
+
+#[test]
+fn query_contains_on_nested_arrays_enforces_step_budget_without_exponential_hang() {
+    // Normal nested `contains` behavior still works.
+    let nested = json!({"a": [1, [2, 3]], "b": "hello world"});
+    assert_eq!(
+        QueryExpr::parse("contains({a: [[2]], b: \"world\"})")
+            .unwrap()
+            .eval(&nested)
+            .unwrap(),
+        vec![json!(true)]
+    );
+    assert_eq!(
+        QueryExpr::parse("contains({a: [[9]]})")
+            .unwrap()
+            .eval(&nested)
+            .unwrap(),
+        vec![json!(false)]
+    );
+
+    // Build a nested array haystack and needle well inside EvalBudget's node cap where
+    // `json_contains` scans non-matching prefixes at every level of the needle tree and must
+    // abort cleanly when EvalBudget's step limit is exceeded.
+    let contains_bomb = format!(
+        "1{} | contains(1{})",
+        " | [0,0,0,0,0,0,0,0,0,0,.]".repeat(7),
+        " | [.,.,.,.]".repeat(7)
+    );
+    let err = QueryExpr::parse(&contains_bomb)
+        .unwrap()
+        .eval(&json!({}))
+        .unwrap_err();
+    assert!(
+        matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+        "expected step-budget LimitExceeded in json_contains, got {err}"
+    );
+}
