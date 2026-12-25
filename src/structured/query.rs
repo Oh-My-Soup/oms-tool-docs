@@ -8,9 +8,13 @@
 //! `startswith(...)`, `endswith(...)`, `ascii_downcase`, `ascii_upcase`, `tostring`, `tonumber`,
 //! `empty`, `add`, `min`, `max`).
 
+use oms_sdk::CancelSignal;
 use serde_json::{Number, Value};
 
-use crate::{error::DocsError, structured::eval::evaluate_root};
+use crate::{
+    error::DocsError,
+    structured::eval::{evaluate_root, evaluate_root_with_cancel},
+};
 
 /// Maximum query string length in bytes (`CS-37`).
 pub const MAX_QUERY_BYTES: usize = 4_096;
@@ -587,5 +591,14 @@ impl QueryExpr {
     /// Evaluate this query against `input` under strict step and emission caps (`CS-37`).
     pub fn eval(&self, input: &Value) -> Result<Vec<Value>, DocsError> {
         evaluate_root(&self.root, input)
+    }
+
+    /// Evaluate this query against `input` with optional cooperative cancellation (`CS-37`).
+    pub(crate) fn eval_with_cancel(
+        &self,
+        input: &Value,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Vec<Value>, DocsError> {
+        evaluate_root_with_cancel(&self.root, input, cancel)
     }
 }

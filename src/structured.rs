@@ -12,7 +12,7 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, SchedulingClass,
     SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
@@ -112,10 +112,32 @@ impl StructuredQueryEngine {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<StructuredQueryResult, DocsError> {
+        Self::query_text_with_cancel(path_hint, text, format, query, offset, limit, None)
+    }
+
+    pub(crate) fn query_text_with_cancel(
+        path_hint: &str,
+        text: &str,
+        format: Option<StructuredFormat>,
+        query: &str,
+        offset: usize,
+        limit: Option<usize>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<StructuredQueryResult, DocsError> {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(DocsError::Cancelled(
+                "structured query cancelled".to_owned(),
+            ));
+        }
         let detected = format.unwrap_or_else(|| StructuredFormat::detect(path_hint, text));
         let root = Self::parse_document(detected, text)?;
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(DocsError::Cancelled(
+                "structured query cancelled".to_owned(),
+            ));
+        }
         let compiled = QueryExpr::parse(query)?;
-        let all_values = compiled.eval(&root)?;
+        let all_values = compiled.eval_with_cancel(&root, cancel)?;
         let total_results = all_values.len();
 
         let (values, truncated) = match limit {
@@ -354,18 +376,20 @@ impl Tool for ReadJsonTool {
         let compact_flag = input.compact;
         let raw_bytes = file_bytes.bytes;
         let query_for_worker = query_str.clone();
+        let cancel_for_worker = ctx.cancel.clone();
 
         let (result, text, text_cut) = run_blocking(&ctx.cancel, move || {
             let utf8 = String::from_utf8(raw_bytes).map_err(|_| {
                 DocsError::StructuredParse(format!("file `{path_hint}` is not valid UTF-8 text"))
             })?;
-            let query_res = StructuredQueryEngine::query_text(
+            let query_res = StructuredQueryEngine::query_text_with_cancel(
                 &path_hint,
                 &utf8,
                 format_override,
                 &query_for_worker,
                 offset,
                 limit,
+                Some(&cancel_for_worker),
             )?;
             let (formatted, cut) = StructuredQueryEngine::format_values(
                 &query_res.values,

@@ -450,3 +450,321 @@ fn query_contains_on_nested_arrays_enforces_step_budget_without_exponential_hang
         "expected step-budget LimitExceeded in json_contains, got {err}"
     );
 }
+
+fn build_and_or_amplified_query(setup: &str, op: &str, use_or: bool) -> String {
+    if use_or {
+        let falses = std::iter::repeat_n("false", 100)
+            .collect::<Vec<_>>()
+            .join(",");
+        if setup.is_empty() {
+            format!("(({falses}) or (({falses}) or ({op} | empty)))")
+        } else {
+            format!("{setup} | (({falses}) or (({falses}) or ({op} | empty)))")
+        }
+    } else {
+        let ones = std::iter::repeat_n("1", 100).collect::<Vec<_>>().join(",");
+        if setup.is_empty() {
+            format!("(({ones}) and (({ones}) and ({op} | empty)))")
+        } else {
+            format!("{setup} | (({ones}) and (({ones}) and ({op} | empty)))")
+        }
+    }
+}
+
+#[test]
+fn query_and_or_empty_amplification_enforces_step_budget_for_array_scans() {
+    let empty_obj = json!({});
+
+    // Normal `min`, `max`, `add`, and `flatten` behavior remains intact.
+    assert_eq!(
+        QueryExpr::parse("min")
+            .unwrap()
+            .eval(&json!([5, 1, 9, 2]))
+            .unwrap(),
+        vec![json!(1)]
+    );
+    assert_eq!(
+        QueryExpr::parse("max")
+            .unwrap()
+            .eval(&json!([5, 1, 9, 2]))
+            .unwrap(),
+        vec![json!(9)]
+    );
+    assert_eq!(
+        QueryExpr::parse("add")
+            .unwrap()
+            .eval(&json!([null, 1, null, 2, 3]))
+            .unwrap(),
+        vec![json!(6.0)]
+    );
+    assert_eq!(
+        QueryExpr::parse("add")
+            .unwrap()
+            .eval(&json!([null, null]))
+            .unwrap(),
+        vec![json!(null)]
+    );
+    assert_eq!(
+        QueryExpr::parse("flatten")
+            .unwrap()
+            .eval(&json!([[1, 2], [], [3]]))
+            .unwrap(),
+        vec![json!([1, 2, 3])]
+    );
+
+    // Self-constructed 10,000-element numeric array from `{}` amplified by `and`/`or` + `| empty`.
+    let build_10k_nums = "[1,1,1,1,1,1,1,1,1,1] | [.,.,.,.,.,.,.,.,.,.] | add | [.,.,.,.,.,.,.,.,.,.] | add | [.,.,.,.,.,.,.,.,.,.] | add";
+    for op in ["min", "max", "add"] {
+        for use_or in [false, true] {
+            let query = build_and_or_amplified_query(build_10k_nums, op, use_or);
+            let err = QueryExpr::parse(&query)
+                .unwrap()
+                .eval(&empty_obj)
+                .unwrap_err();
+            assert!(
+                matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+                "expected step-budget LimitExceeded for self-constructed `{op}` (use_or={use_or}), got {err}"
+            );
+        }
+    }
+
+    // Pre-parsed large array input amplified by `and`/`or` + `| empty`.
+    let big_nums = serde_json::Value::Array(vec![json!(1); 10_000]);
+    for op in ["min", "max", "add"] {
+        for use_or in [false, true] {
+            let query = build_and_or_amplified_query("", op, use_or);
+            let err = QueryExpr::parse(&query)
+                .unwrap()
+                .eval(&big_nums)
+                .unwrap_err();
+            assert!(
+                matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+                "expected step-budget LimitExceeded for pre-parsed `{op}` (use_or={use_or}), got {err}"
+            );
+        }
+    }
+
+    // Deeply shared nested arrays inside `min`/`max` exercise step charging inside `value_ordering`.
+    let shared_inner = serde_json::Value::Array(vec![json!(1); 2_000]);
+    let nested_pair = serde_json::Value::Array(vec![shared_inner.clone(), shared_inner]);
+    let nested_query = build_and_or_amplified_query("", "min", false);
+    let nested_err = QueryExpr::parse(&nested_query)
+        .unwrap()
+        .eval(&nested_pair)
+        .unwrap_err();
+    assert!(
+        matches!(nested_err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+        "expected step-budget LimitExceeded inside value_ordering for nested arrays, got {nested_err}"
+    );
+
+    // All-null array in `add` and empty-array flood in `flatten` cannot bypass step budget either.
+    let all_nulls = serde_json::Value::Array(vec![json!(null); 10_000]);
+    let null_add_err = QueryExpr::parse(&build_and_or_amplified_query("", "add", false))
+        .unwrap()
+        .eval(&all_nulls)
+        .unwrap_err();
+    assert!(
+        matches!(null_add_err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+        "expected step-budget LimitExceeded for all-null `add`, got {null_add_err}"
+    );
+
+    let empty_arrays = serde_json::Value::Array(vec![json!([]); 10_000]);
+    let flatten_err = QueryExpr::parse(&build_and_or_amplified_query("", "flatten", false))
+        .unwrap()
+        .eval(&empty_arrays)
+        .unwrap_err();
+    assert!(
+        matches!(flatten_err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+        "expected step-budget LimitExceeded for empty-array `flatten`, got {flatten_err}"
+    );
+}
+
+#[test]
+fn query_and_or_empty_amplification_enforces_step_budget_for_string_scans() {
+    let empty_obj = json!({});
+
+    // Normal string operations remain exact, including multi-byte UTF-8 character slicing.
+    assert_eq!(
+        QueryExpr::parse("length")
+            .unwrap()
+            .eval(&json!("héllo"))
+            .unwrap(),
+        vec![json!(5)]
+    );
+    assert_eq!(
+        QueryExpr::parse(".[1:4]")
+            .unwrap()
+            .eval(&json!("héllo"))
+            .unwrap(),
+        vec![json!("éll")]
+    );
+    assert_eq!(
+        QueryExpr::parse("contains(\"ll\")")
+            .unwrap()
+            .eval(&json!("héllo"))
+            .unwrap(),
+        vec![json!(true)]
+    );
+    assert_eq!(
+        QueryExpr::parse("tonumber")
+            .unwrap()
+            .eval(&json!("  42  "))
+            .unwrap(),
+        vec![json!(42)]
+    );
+
+    // Self-constructed 1,000,000-byte string from `{}` amplified by `and`/`or` + `| empty`.
+    // `"000...0"` parses cleanly via `tonumber` as `0`, while `"aaa...a"` exercises `(tonumber)?`
+    // where `?` must not swallow `LimitExceeded`.
+    let build_1mb_zero_str = format!("\"0\"{}", " | [.,.,.,.,.,.,.,.,.,.] | add".repeat(6));
+    let build_1mb_alpha_str = format!("\"a\"{}", " | [.,.,.,.,.,.,.,.,.,.] | add".repeat(6));
+    for (setup, op) in [
+        (&build_1mb_alpha_str, "length"),
+        (&build_1mb_alpha_str, "contains(\"b\")"),
+        (&build_1mb_zero_str, "tonumber"),
+        (&build_1mb_alpha_str, "(tonumber)?"),
+        (&build_1mb_alpha_str, ".[0:0]"),
+    ] {
+        for use_or in [false, true] {
+            let query = build_and_or_amplified_query(setup, op, use_or);
+            let err = QueryExpr::parse(&query)
+                .unwrap()
+                .eval(&empty_obj)
+                .unwrap_err();
+            assert!(
+                matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+                "expected step-budget LimitExceeded for self-constructed string `{op}` (use_or={use_or}), got {err}"
+            );
+        }
+    }
+
+    // Pre-parsed 1 MiB string input (including non-numeric string under `(tonumber)?`).
+    let big_alpha = serde_json::Value::String("a".repeat(1_048_576));
+    let big_spaces_num = serde_json::Value::String(format!("{}1", " ".repeat(1_048_575)));
+    for (op, input_val) in [
+        ("length", &big_alpha),
+        ("contains(\"b\")", &big_alpha),
+        ("(tonumber)?", &big_alpha),
+        ("tonumber", &big_spaces_num),
+        (".[0:0]", &big_alpha),
+    ] {
+        for use_or in [false, true] {
+            let query = build_and_or_amplified_query("", op, use_or);
+            let err = QueryExpr::parse(&query)
+                .unwrap()
+                .eval(input_val)
+                .unwrap_err();
+            assert!(
+                matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+                "expected step-budget LimitExceeded for pre-parsed string `{op}` (use_or={use_or}), got {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn query_sorting_dedup_and_comparisons_enforce_step_budget() {
+    // Normal sort, unique, and equality semantics remain intact.
+    assert_eq!(
+        QueryExpr::parse("sort")
+            .unwrap()
+            .eval(&json!([3, 1, 2, 1]))
+            .unwrap(),
+        vec![json!([1, 1, 2, 3])]
+    );
+    assert_eq!(
+        QueryExpr::parse("unique")
+            .unwrap()
+            .eval(&json!([3, 1, 2, 1]))
+            .unwrap(),
+        vec![json!([1, 2, 3])]
+    );
+    assert_eq!(
+        QueryExpr::parse(".a == .b")
+            .unwrap()
+            .eval(&json!({"a": [1, {"k": "v"}], "b": [1, {"k": "v"}]}))
+            .unwrap(),
+        vec![json!(true)]
+    );
+
+    // Sorting many large equal-prefix strings hits step budget cleanly without O(N log N * M) hang.
+    let shared_prefix = "a".repeat(65_536);
+    let long_strings = serde_json::Value::Array(
+        (0_u32..40)
+            .map(|idx| serde_json::Value::String(format!("{shared_prefix}{idx:04}")))
+            .collect(),
+    );
+    for op in ["sort", "unique"] {
+        let query = build_and_or_amplified_query("", op, false);
+        let err = QueryExpr::parse(&query)
+            .unwrap()
+            .eval(&long_strings)
+            .unwrap_err();
+        assert!(
+            matches!(err, DocsError::LimitExceeded(_)),
+            "expected LimitExceeded for `{op}` on long equal-prefix strings, got {err}"
+        );
+    }
+
+    // Oversized array passed to `sort`/`unique` fails fast before cloning.
+    let oversized = serde_json::Value::Array(vec![json!(0); 100_005]);
+    for op in ["sort", "unique"] {
+        let err = QueryExpr::parse(op).unwrap().eval(&oversized).unwrap_err();
+        assert!(
+            matches!(err, DocsError::LimitExceeded(ref msg) if msg.contains("step budget")),
+            "expected step-budget LimitExceeded for oversized `{op}`, got {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_json_tool_enforces_step_budget_and_cancellation_for_amplified_queries() {
+    let payload_bytes = b"{}".to_vec();
+    let proxy: Arc<dyn HostCapProxy> = Arc::new(MemoryHostProxy::from_entries(vec![(
+        "empty.json",
+        payload_bytes,
+    )]));
+    let tool = ReadJsonTool::new();
+
+    // Amplified string scan query executed via `ReadJsonTool` must abort with an error cleanly.
+    let build_1mb_str = format!("\"a\"{}", " | [.,.,.,.,.,.,.,.,.,.] | add".repeat(6));
+    let amplified_query = build_and_or_amplified_query(&build_1mb_str, "contains(\"b\")", false);
+    let limit_err = tool
+        .execute(
+            make_invocation(json!({
+                "path": "empty.json",
+                "query": amplified_query
+            })),
+            make_ctx(Arc::clone(&proxy)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        limit_err.to_string().contains("step budget"),
+        "expected ReadJsonTool to reject amplified scan with step budget error, got {limit_err}"
+    );
+
+    // Pre-cancelled `CancelSignal` fails closed with cancellation error.
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancelled_ctx = ToolExecutionContext {
+        host_caps: proxy,
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel: cancel_sig,
+        earlier_settled: EarlierSettled::default(),
+    };
+    let cancel_err = tool
+        .execute(
+            make_invocation(json!({
+                "path": "empty.json",
+                "query": "."
+            })),
+            cancelled_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cancel_err, SdkError::Cancelled(_)),
+        "expected SdkError::Cancelled for pre-cancelled signal, got {cancel_err}"
+    );
+}

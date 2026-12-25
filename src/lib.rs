@@ -1,6 +1,6 @@
 //! `oms-tool-docs` — Confined, bounded pure-Rust document (`markit`), archive, read-only SQLite,
 //! JSON/YAML/TOML structural query, and media container metadata reader tools for OMS v2
-//! (`P1-23`, RFC-0001 §4.3, §4.4 Slot 3).
+//! (RFC-0001 §4.3, §4.4 Slot 3).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` across the entire crate (`CS-15`, `CS-64`).
