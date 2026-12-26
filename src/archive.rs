@@ -1,7 +1,9 @@
 //! Bounded, confined archive inspector (`ArchiveInspector`) and OMS Slot 3 tool (`ReadArchiveTool`).
 //!
 //! Supports `.zip`, `.tar`, and `.tar.gz`/`.tgz` archives with strict zip-slip path rejection
-//! and zip-bomb / gzip-bomb decompression ratio and size enforcement (`CS-37`).
+//! and zip-bomb / gzip-bomb decompression ratio and size enforcement (`CS-37`). The size limits
+//! apply to the entry that is read. Listing keeps no contents, so larger
+//! archives can be listed too.
 
 pub(crate) mod safety;
 pub(crate) mod tar_reader;
@@ -49,6 +51,8 @@ pub const HARD_ARCHIVE_LIST_LIMIT: usize = 1_000;
 pub enum ArchiveEntryKind {
     File,
     Directory,
+    /// A symbolic or hard link. It is listed, but never followed.
+    Link,
 }
 
 /// Metadata for a single validated entry inside an archive.
@@ -281,6 +285,7 @@ fn format_listing_text(listing: &ArchiveListing) -> String {
     for entry in &listing.entries {
         match entry.kind {
             ArchiveEntryKind::Directory => lines.push(format!("{}/ (dir)", entry.path)),
+            ArchiveEntryKind::Link => lines.push(format!("{} (link, not followed)", entry.path)),
             ArchiveEntryKind::File => {
                 lines.push(format!(
                     "{} ({} bytes)",

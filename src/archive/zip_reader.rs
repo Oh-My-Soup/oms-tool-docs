@@ -7,7 +7,7 @@ use zip::{ZipArchive, result::ZipError};
 use crate::{
     archive::{
         ArchiveEntryInfo, ArchiveEntryKind, ArchiveExtractedEntry,
-        safety::{DecompressionBudget, validate_archive_entry_path},
+        safety::{DecompressionBudget, require_readable_entry, validate_archive_entry_path},
     },
     bounds::DecompressionPolicy,
     error::DocsError,
@@ -86,6 +86,26 @@ fn is_zip_directory(raw_name: &str, entry_is_dir: bool, unix_mode: Option<u32>) 
     }
 }
 
+/// Kind of an archive member. Links are allowed, because nothing here follows them.
+fn zip_entry_kind(
+    raw_name: &str,
+    is_symlink: bool,
+    entry_is_dir: bool,
+    unix_mode: Option<u32>,
+) -> Result<ArchiveEntryKind, DocsError> {
+    let file_type = unix_mode.map_or(0, |mode| mode & POSIX_FILE_TYPE_MASK);
+    if is_symlink || file_type == POSIX_SYMLINK_TYPE {
+        return Ok(ArchiveEntryKind::Link);
+    }
+
+    reject_unsafe_zip_entry_type(is_symlink, unix_mode, raw_name)?;
+    if is_zip_directory(raw_name, entry_is_dir, unix_mode) {
+        Ok(ArchiveEntryKind::Directory)
+    } else {
+        Ok(ArchiveEntryKind::File)
+    }
+}
+
 fn validate_zip_root_dot_entry(
     raw_name: &str,
     is_symlink: bool,
@@ -115,7 +135,7 @@ fn validate_zip_root_dot_entry(
     Ok(())
 }
 
-/// List and validate every entry in a ZIP archive against zip-slip and zip-bomb bounds.
+/// List every entry in a ZIP archive after checking its path and type.
 pub(crate) fn list_zip_entries(
     bytes: &[u8],
     policy: &DecompressionPolicy,
@@ -140,24 +160,20 @@ pub(crate) fn list_zip_entries(
                 entry.unix_mode(),
                 compressed,
                 uncompressed,
-                Some(&mut budget),
+                None,
             )?;
             continue;
         };
-        reject_unsafe_zip_entry_type(entry.is_symlink(), entry.unix_mode(), &clean_path)?;
-
-        let is_dir = is_zip_directory(&raw_name, entry.is_dir(), entry.unix_mode());
-        if !is_dir || uncompressed > 0 {
-            budget.account_declared_entry(compressed, uncompressed, &clean_path)?;
-        }
+        let kind = zip_entry_kind(
+            &raw_name,
+            entry.is_symlink(),
+            entry.is_dir(),
+            entry.unix_mode(),
+        )?;
 
         entries.push(ArchiveEntryInfo {
             path: clean_path,
-            kind: if is_dir {
-                ArchiveEntryKind::Directory
-            } else {
-                ArchiveEntryKind::File
-            },
+            kind,
             uncompressed_size: uncompressed,
             compressed_size: Some(compressed),
         });
@@ -176,8 +192,8 @@ pub(crate) fn extract_zip_entry(
         .ok_or_else(|| DocsError::InvalidInput("archive entry path must name a file".to_owned()))?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| map_zip_error(&err))?;
 
-    // First validate all central-directory entries fail-closed so bombs or traversal entries
-    // hidden elsewhere in the archive are rejected before extraction.
+    // First check the paths and types of all entries, so that an archive with an unsafe one is
+    // refused as a whole. Only the target is unpacked, so the size limits apply only to it.
     let mut list_budget = DecompressionBudget::new(*policy);
     let mut matched_index: Option<usize> = None;
 
@@ -187,38 +203,35 @@ pub(crate) fn extract_zip_entry(
             .by_index_raw(idx)
             .map_err(|err| map_zip_error(&err))?;
         let raw_name = raw_entry.name().to_owned();
-        let compressed = raw_entry.compressed_size();
-        let uncompressed = raw_entry.size();
         let Some(clean_path) = validate_archive_entry_path(&raw_name)? else {
             validate_zip_root_dot_entry(
                 &raw_name,
                 raw_entry.is_symlink(),
                 raw_entry.is_dir(),
                 raw_entry.unix_mode(),
-                compressed,
-                uncompressed,
-                Some(&mut list_budget),
+                raw_entry.compressed_size(),
+                raw_entry.size(),
+                None,
             )?;
             continue;
         };
-        reject_unsafe_zip_entry_type(raw_entry.is_symlink(), raw_entry.unix_mode(), &clean_path)?;
-        let is_dir = is_zip_directory(&raw_name, raw_entry.is_dir(), raw_entry.unix_mode());
-        if !is_dir || uncompressed > 0 {
-            list_budget.account_declared_entry(compressed, uncompressed, &clean_path)?;
+        let kind = zip_entry_kind(
+            &raw_name,
+            raw_entry.is_symlink(),
+            raw_entry.is_dir(),
+            raw_entry.unix_mode(),
+        )?;
+        if clean_path != normalized_target {
+            continue;
         }
-        if clean_path == normalized_target {
-            if is_dir {
-                return Err(DocsError::InvalidInput(format!(
-                    "archive entry `{normalized_target}` is a directory, not a file"
-                )));
-            }
-            if raw_entry.encrypted() {
-                return Err(DocsError::ArchiveFormat(format!(
-                    "zip entry `{normalized_target}` is encrypted and unsupported"
-                )));
-            }
-            matched_index = Some(idx);
+
+        require_readable_entry(kind, &normalized_target)?;
+        if raw_entry.encrypted() {
+            return Err(DocsError::ArchiveFormat(format!(
+                "zip entry `{normalized_target}` is encrypted and unsupported"
+            )));
         }
+        matched_index = Some(idx);
     }
 
     let index = matched_index.ok_or_else(|| {

@@ -303,7 +303,7 @@ impl Tool for ReadJsonTool {
                 "required": ["path"],
                 "properties": {
                     "root_handle": { "type": "string", "minLength": 1, "description": "Optional workspace root handle (defaults to \"workspace\")." },
-                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the JSON, JSONL, YAML, or TOML file." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the JSON, JSONL, YAML, or TOML file. JSONL, and YAML with several documents, is read as an array." },
                     "query": { "type": "string", "description": "Pure-Rust jq-style filter expression (defaults to \".\")." },
                     "format": { "type": "string", "enum": ["json", "jsonl", "yaml", "toml"], "description": "Optional explicit format override." },
                     "raw": { "type": "boolean", "description": "Emit string values without JSON quotes (like `jq -r`)." },

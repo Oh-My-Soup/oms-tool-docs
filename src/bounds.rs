@@ -96,7 +96,7 @@ impl DecompressionPolicy {
     }
 }
 
-/// Supported document formats handled by `MarkitReader` and `ReadPdfTool`.
+/// Supported document formats handled by `MarkitReader` and `ReadDocumentTool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DocumentFormat {

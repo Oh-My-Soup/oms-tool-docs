@@ -13,12 +13,16 @@ use crate::{
         ArchiveEntryInfo, ArchiveEntryKind, ArchiveExtractedEntry,
         safety::{
             BoundedDecompressReader, CountingReader, DecompressionBudget, extract_bomb_io_error,
-            validate_archive_entry_path,
+            require_readable_entry, validate_archive_entry_path,
         },
     },
     bounds::DecompressionPolicy,
     error::DocsError,
 };
+
+/// Most unpacked bytes of a `.tar.gz` file that are read to find its entries. The `tar` crate keeps
+/// long names and extended headers in memory, so the expansion ratio alone is not a safe limit.
+const MAX_UNPACKED_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 fn map_tar_io_error(err: &io::Error, context: &str) -> DocsError {
     if let Some(bomb_msg) = extract_bomb_io_error(err) {
@@ -37,9 +41,7 @@ fn validate_tar_entry_type(
     } else if entry_type.is_dir() {
         Ok(ArchiveEntryKind::Directory)
     } else if entry_type.is_symlink() || entry_type.is_hard_link() {
-        Err(DocsError::ZipSlip(format!(
-            "tar entry `{clean_path}` is a symlink or hardlink, which is forbidden"
-        )))
+        Ok(ArchiveEntryKind::Link)
     } else if entry_type.is_character_special()
         || entry_type.is_block_special()
         || entry_type.is_fifo()
@@ -58,12 +60,8 @@ fn validate_tar_root_dot_entry(
     entry_type: EntryType,
     raw_path: &str,
     size: u64,
-    budget: &mut DecompressionBudget,
 ) -> Result<(), DocsError> {
     let kind = validate_tar_entry_type(entry_type, raw_path)?;
-    if size > 0 {
-        budget.account_declared_entry(size, size, raw_path)?;
-    }
     if kind != ArchiveEntryKind::Directory {
         return Err(DocsError::ZipSlip(format!(
             "tar root-dot entry `{raw_path}` must be a regular directory"
@@ -92,6 +90,12 @@ fn list_tar_stream<R: Read>(
     for entry_res in entries {
         budget.record_entry()?;
         let entry = entry_res.map_err(|err| map_tar_io_error(&err, "failed reading tar entry"))?;
+        let entry_type = entry.header().entry_type();
+        // Metadata for the whole archive and no member of it. `git archive` writes one first.
+        if entry_type.is_pax_global_extensions() {
+            continue;
+        }
+
         let raw_path_cow = entry
             .path()
             .map_err(|err| map_tar_io_error(&err, "failed decoding tar entry path"))?;
@@ -99,19 +103,12 @@ fn list_tar_stream<R: Read>(
             .to_str()
             .ok_or_else(|| DocsError::ZipSlip("tar entry path is not valid UTF-8".to_owned()))?;
         let size = entry.size();
-        let entry_type = entry.header().entry_type();
         let Some(clean_path) = validate_archive_entry_path(raw_path)? else {
-            validate_tar_root_dot_entry(entry_type, raw_path, size, &mut budget)?;
+            validate_tar_root_dot_entry(entry_type, raw_path, size)?;
             continue;
         };
 
         let kind = validate_tar_entry_type(entry_type, &clean_path)?;
-        if kind == ArchiveEntryKind::File || size > 0 {
-            // For raw tar, compressed == uncompressed so ratio is 1x; for gzipped tar,
-            // BoundedDecompressReader continuously enforces real gzip ratio on the stream.
-            budget.account_declared_entry(size, size, &clean_path)?;
-        }
-
         results.push(ArchiveEntryInfo {
             path: clean_path,
             kind,
@@ -141,6 +138,12 @@ fn extract_tar_stream<R: Read>(
     for entry_res in entries {
         budget.record_entry()?;
         let entry = entry_res.map_err(|err| map_tar_io_error(&err, "failed reading tar entry"))?;
+        let entry_type = entry.header().entry_type();
+        // Metadata for the whole archive and no member of it. `git archive` writes one first.
+        if entry_type.is_pax_global_extensions() {
+            continue;
+        }
+
         let raw_path_cow = entry
             .path()
             .map_err(|err| map_tar_io_error(&err, "failed decoding tar entry path"))?;
@@ -148,36 +151,36 @@ fn extract_tar_stream<R: Read>(
             .to_str()
             .ok_or_else(|| DocsError::ZipSlip("tar entry path is not valid UTF-8".to_owned()))?;
         let size = entry.size();
-        let entry_type = entry.header().entry_type();
         let Some(clean_path) = validate_archive_entry_path(raw_path)? else {
-            validate_tar_root_dot_entry(entry_type, raw_path, size, &mut budget)?;
+            validate_tar_root_dot_entry(entry_type, raw_path, size)?;
             continue;
         };
 
         let kind = validate_tar_entry_type(entry_type, &clean_path)?;
-
-        if clean_path == normalized_target {
-            if kind == ArchiveEntryKind::Directory {
-                return Err(DocsError::InvalidInput(format!(
-                    "archive entry `{normalized_target}` is a directory, not a file"
-                )));
-            }
-            if size > policy.max_entry_bytes {
-                return Err(DocsError::ArchiveBomb(format!(
-                    "tar entry `{normalized_target}` ({size} bytes) exceeds limit ({} bytes)",
-                    policy.max_entry_bytes
-                )));
-            }
-            let content = budget.read_entry_bounded(entry, size, &normalized_target)?;
-            let actual_size = u64::try_from(content.len()).unwrap_or(u64::MAX);
-            found = Some(ArchiveExtractedEntry {
-                path: normalized_target.clone(),
-                size: actual_size,
-                bytes: content,
-            });
-        } else if kind == ArchiveEntryKind::File || size > 0 {
-            budget.account_declared_entry(size, size, &clean_path)?;
+        if clean_path != normalized_target {
+            continue;
         }
+
+        require_readable_entry(kind, &normalized_target)?;
+        if size > policy.max_entry_bytes {
+            return Err(DocsError::ArchiveBomb(format!(
+                "tar entry `{normalized_target}` ({size} bytes) exceeds limit ({} bytes)",
+                policy.max_entry_bytes
+            )));
+        }
+
+        // A later entry with the same path replaces this one, and only one is kept in memory.
+        let content = DecompressionBudget::new(*policy).read_entry_bounded(
+            entry,
+            size,
+            &normalized_target,
+        )?;
+        let actual_size = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        found = Some(ArchiveExtractedEntry {
+            path: normalized_target.clone(),
+            size: actual_size,
+            bytes: content,
+        });
     }
 
     found.ok_or_else(|| {
@@ -187,6 +190,18 @@ fn extract_tar_stream<R: Read>(
     })
 }
 
+/// The unpacked bytes of a `.tar.gz` file. All of them must be read to find the entries, but only
+/// the wanted entry is kept, so this limit can be higher than that for unpacked contents.
+fn unpack_gzip<'bytes>(bytes: &'bytes [u8], policy: &DecompressionPolicy) -> impl Read + 'bytes {
+    let counter = Arc::new(AtomicU64::new(0));
+    let counting = CountingReader::new(Cursor::new(bytes), Arc::clone(&counter));
+    let stream_policy = DecompressionPolicy {
+        max_total_bytes: policy.max_total_bytes.max(MAX_UNPACKED_STREAM_BYTES),
+        ..*policy
+    };
+    BoundedDecompressReader::new(GzDecoder::new(counting), counter, stream_policy)
+}
+
 /// List and validate every entry in a `.tar` or `.tar.gz` archive.
 pub(crate) fn list_tar_entries(
     bytes: &[u8],
@@ -194,11 +209,7 @@ pub(crate) fn list_tar_entries(
     policy: &DecompressionPolicy,
 ) -> Result<Vec<ArchiveEntryInfo>, DocsError> {
     if gzipped {
-        let counter = Arc::new(AtomicU64::new(0));
-        let counting = CountingReader::new(Cursor::new(bytes), Arc::clone(&counter));
-        let decoder = GzDecoder::new(counting);
-        let guarded = BoundedDecompressReader::new(decoder, counter, *policy);
-        list_tar_stream(guarded, policy)
+        list_tar_stream(unpack_gzip(bytes, policy), policy)
     } else {
         list_tar_stream(Cursor::new(bytes), policy)
     }
@@ -212,11 +223,7 @@ pub(crate) fn extract_tar_entry(
     policy: &DecompressionPolicy,
 ) -> Result<ArchiveExtractedEntry, DocsError> {
     if gzipped {
-        let counter = Arc::new(AtomicU64::new(0));
-        let counting = CountingReader::new(Cursor::new(bytes), Arc::clone(&counter));
-        let decoder = GzDecoder::new(counting);
-        let guarded = BoundedDecompressReader::new(decoder, counter, *policy);
-        extract_tar_stream(guarded, target_path, policy)
+        extract_tar_stream(unpack_gzip(bytes, policy), target_path, policy)
     } else {
         extract_tar_stream(Cursor::new(bytes), target_path, policy)
     }

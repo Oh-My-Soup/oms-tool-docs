@@ -1,4 +1,4 @@
-//! Behavior-named integration tests for `MarkitReader` and `ReadPdfTool`
+//! Behavior-named integration tests for `MarkitReader` and `ReadDocumentTool`
 //! (PDF, DOCX, XLSX, PPTX, HTML, CSV, TSV, manifest compatibility, and bomb/zip-slip guards).
 
 use std::{
@@ -22,7 +22,7 @@ use oms_sdk::{
 };
 use oms_tool_docs::{
     DecompressionPolicy, DocsError, DocumentFormat, MODULE_ID, MODULE_VERSION, MarkitOptions,
-    MarkitReader, PUBLISHER_ID, ReadPdfTool, build_rpc_server, handshake_info,
+    MarkitReader, PUBLISHER_ID, ReadDocumentTool, build_rpc_server, handshake_info,
     module_manifest_toml,
 };
 use oms_wire::WireLimits;
@@ -257,10 +257,13 @@ async fn docx_document_converts_headings_lists_links_and_tables_to_markdown() {
         "docs/spec.docx",
         docx_bytes,
     )]));
-    let tool = ReadPdfTool::new();
+    let tool = ReadDocumentTool::new();
     let output = tool
         .execute(
-            make_invocation("read_pdf", serde_json::json!({ "path": "docs/spec.docx" })),
+            make_invocation(
+                "read_document",
+                serde_json::json!({ "path": "docs/spec.docx" }),
+            ),
             make_ctx(proxy),
         )
         .await
@@ -394,51 +397,56 @@ fn pptx_presentation_converts_slides_tables_and_speaker_notes_to_markdown() {
     assert!(doc.markdown.contains("Remind audience of latency wins."));
 }
 
-#[tokio::test]
-async fn pdf_document_extracts_text_page_range_and_metadata() {
+#[test]
+fn pdf_document_extracts_text_page_range_and_metadata() {
     let pdf_bytes = build_two_page_pdf();
-    let proxy = Arc::new(MemoryHostProxy::from_entries(vec![(
-        "manual.pdf",
-        pdf_bytes,
-    )]));
-    let tool = ReadPdfTool::new();
-
-    let full = tool
-        .execute(
-            make_invocation("read_pdf", serde_json::json!({ "path": "manual.pdf" })),
-            make_ctx(Arc::clone(&proxy) as Arc<dyn HostCapProxy>),
-        )
-        .await
+    let full = MarkitReader::new()
+        .read_bytes("manual.pdf", &pdf_bytes)
         .unwrap();
-
-    let ContentBlock::Text { text: full_text } = &full.content_blocks[0] else {
-        panic!("expected text block");
-    };
-    assert!(full_text.contains("Alpha page summary"));
-    assert!(full_text.contains("Beta second page details"));
-    assert_eq!(full.details_json["total_pages"], 2);
+    assert!(full.markdown.contains("Alpha page summary"));
+    assert!(full.markdown.contains("Beta second page details"));
+    assert_eq!(full.total_pages, Some(2));
     assert_eq!(
-        full.details_json["metadata"]["title"],
-        "OMS Architecture Notes"
+        full.metadata.title.as_deref(),
+        Some("OMS Architecture Notes")
     );
-    assert_eq!(full.details_json["metadata"]["author"], "OMS Contributors");
+    assert_eq!(full.metadata.author.as_deref(), Some("OMS Contributors"));
 
-    let page_two = tool
-        .execute(
-            make_invocation(
-                "read_pdf",
-                serde_json::json!({ "path": "manual.pdf", "start_page": 2, "end_page": 2 }),
-            ),
-            make_ctx(proxy),
-        )
-        .await
-        .unwrap();
-    let ContentBlock::Text { text: p2_text } = &page_two.content_blocks[0] else {
-        panic!("expected text block");
-    };
-    assert!(!p2_text.contains("Alpha page summary"));
-    assert!(p2_text.contains("Beta second page details"));
-    assert_eq!(page_two.details_json["pages_extracted"], 1);
+    let page_two = MarkitReader::with_options(MarkitOptions {
+        start_page: Some(2),
+        end_page: Some(2),
+        ..MarkitOptions::default()
+    })
+    .read_bytes("manual.pdf", &pdf_bytes)
+    .unwrap();
+    assert!(!page_two.markdown.contains("Alpha page summary"));
+    assert!(page_two.markdown.contains("Beta second page details"));
+    assert_eq!(page_two.pages_extracted, 1);
+}
+
+/// Parsing a PDF has no memory limit, so no call of the model may start it.
+#[tokio::test]
+async fn the_tool_refuses_pdf_files_however_they_are_named() {
+    let pdf_bytes = build_two_page_pdf();
+    let proxy = Arc::new(MemoryHostProxy::from_entries(vec![
+        ("manual.pdf", pdf_bytes.clone()),
+        ("manual", pdf_bytes),
+    ]));
+    let tool = ReadDocumentTool::new();
+    for args in [
+        serde_json::json!({ "path": "manual.pdf" }),
+        serde_json::json!({ "path": "manual" }),
+        serde_json::json!({ "path": "manual", "format": "pdf" }),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation("read_document", args.clone()),
+                make_ctx(Arc::clone(&proxy) as Arc<dyn HostCapProxy>),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not available"), "{args}: {err}");
+    }
 }
 
 #[test]

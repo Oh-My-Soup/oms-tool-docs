@@ -23,8 +23,8 @@ use oms_sdk::{
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_docs::{
-    ArchiveFormat, ArchiveInspector, DecompressionPolicy, DocsError, ReadArchiveConfig,
-    ReadArchiveTool, validate_archive_entry_path,
+    ArchiveEntryKind, ArchiveFormat, ArchiveInspector, DecompressionPolicy, DocsError,
+    ReadArchiveConfig, ReadArchiveTool, validate_archive_entry_path,
 };
 use tar::{Builder, EntryType, Header};
 use tempfile::TempDir;
@@ -286,18 +286,52 @@ fn zip_archive_rejects_parent_traversal_absolute_and_backslash_zip_slip() {
             .unwrap();
         writer.finish().unwrap();
     }
-    let symlink_zip = symlink_cursor.into_inner();
-    let err = ArchiveInspector::new()
-        .list_entries("symlink.zip", &symlink_zip, None, 0, 10)
-        .unwrap_err();
+    assert_link_is_listed_but_not_read("symlink.zip", &symlink_cursor.into_inner(), "link.txt");
+}
+
+fn assert_link_is_listed_but_not_read(archive: &str, bytes: &[u8], link: &str) {
+    let inspector = ArchiveInspector::new();
+    let listing = inspector.list_entries(archive, bytes, None, 0, 10).unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].path, link);
+    assert_eq!(listing.entries[0].kind, ArchiveEntryKind::Link);
+
+    let err = inspector.extract_entry(archive, bytes, link).unwrap_err();
     assert!(
         matches!(err, DocsError::ZipSlip(_)),
-        "expected ZipSlip for symlink, got {err}"
+        "expected ZipSlip for a link in {archive}, got {err}"
     );
 }
 
+/// What `git archive HEAD` writes: a global header with the commit first, then the members.
 #[test]
-fn tar_gz_archive_rejects_parent_traversal_and_symlink_entries() {
+fn git_archive_tarballs_can_be_listed_and_read() {
+    let mut tar_bytes = build_raw_tar_with_untrusted_path(
+        "pax_global_header",
+        b"52 comment=0123456789abcdef0123456789abcdef01234567\n",
+        b'g',
+    );
+    // The members follow in place of the two empty blocks that end an archive.
+    tar_bytes.truncate(tar_bytes.len() - 1024);
+    tar_bytes.extend(build_tar(&[("repo/README.md", b"# Repo\n")]));
+
+    let inspector = ArchiveInspector::new();
+    for (name, bytes) in [
+        ("repo.tar.gz", gzip_bytes(&tar_bytes)),
+        ("repo.tar", tar_bytes),
+    ] {
+        let listing = inspector.list_entries(name, &bytes, None, 0, 10).unwrap();
+        assert_eq!(listing.total_entries, 1, "{name}");
+        assert_eq!(listing.entries[0].path, "repo/README.md");
+        let readme = inspector
+            .extract_entry(name, &bytes, "repo/README.md")
+            .unwrap();
+        assert_eq!(readme.bytes, b"# Repo\n");
+    }
+}
+
+#[test]
+fn tar_gz_archive_rejects_parent_traversal_and_does_not_follow_symlinks() {
     let traversal_tar = build_raw_tar_with_untrusted_path("../escape.txt", b"boom", b'0');
     let traversal_gz = gzip_bytes(&traversal_tar);
     let err = ArchiveInspector::new()
@@ -317,28 +351,13 @@ fn tar_gz_archive_rejects_parent_traversal_and_symlink_entries() {
         .append_link(&mut header, "escape_link", "/etc/passwd")
         .unwrap();
     let symlink_gz = gzip_bytes(&builder.into_inner().unwrap());
-
-    let sym_err = ArchiveInspector::new()
-        .list_entries("symlink.tar.gz", &symlink_gz, None, 0, 10)
-        .unwrap_err();
-    assert!(
-        matches!(sym_err, DocsError::ZipSlip(_)),
-        "expected ZipSlip for tar symlink, got {sym_err}"
-    );
+    assert_link_is_listed_but_not_read("symlink.tar.gz", &symlink_gz, "escape_link");
 }
 
 #[test]
 fn zip_bomb_exceeding_decompression_ratio_is_rejected() {
     let zeroes = vec![0_u8; 256 * 1024];
     let bomb_zip = build_zip(&[("zeros.txt", &zeroes, None)]);
-
-    let list_err = ArchiveInspector::new()
-        .list_entries("bomb.zip", &bomb_zip, None, 0, 10)
-        .unwrap_err();
-    assert!(
-        matches!(list_err, DocsError::ArchiveBomb(_)),
-        "expected ArchiveBomb on list, got {list_err}"
-    );
 
     let extract_err = ArchiveInspector::new()
         .extract_entry("bomb.zip", &bomb_zip, "zeros.txt")
@@ -365,22 +384,37 @@ fn tar_gz_bomb_exceeding_decompression_ratio_is_rejected() {
 }
 
 #[test]
-fn archive_exceeding_total_uncompressed_limit_is_rejected() {
+fn size_limits_apply_to_the_entry_that_is_read_and_not_to_its_neighbors() {
     let zip_bytes = build_zip(&[
-        ("a.txt", b"aaaaaaaaaa", None),
-        ("b.txt", b"bbbbbbbbbb", None),
+        ("small.txt", b"small", None),
+        ("large.txt", b"larger than the limit", None),
+    ]);
+    let tar_bytes = build_tar(&[
+        ("small.txt", b"small"),
+        ("large.txt", b"larger than the limit"),
     ]);
     let tiny_policy = DecompressionPolicy {
         max_entry_bytes: 16,
-        max_total_bytes: 15,
+        max_total_bytes: 16,
         max_entries: 10,
         max_compression_ratio: 100,
         ratio_check_min_bytes: 64 * 1024,
     };
-    let err = ArchiveInspector::with_policy(tiny_policy)
-        .list_entries("tight.zip", &zip_bytes, None, 0, 10)
-        .unwrap_err();
-    assert!(matches!(err, DocsError::ArchiveBomb(_)));
+    let inspector = ArchiveInspector::with_policy(tiny_policy);
+    for (name, bytes) in [
+        ("tight.zip", zip_bytes),
+        ("tight.tar.gz", gzip_bytes(&tar_bytes)),
+        ("tight.tar", tar_bytes),
+    ] {
+        let listing = inspector.list_entries(name, &bytes, None, 0, 10).unwrap();
+        assert_eq!(listing.total_entries, 2, "{name}");
+        let small = inspector.extract_entry(name, &bytes, "small.txt").unwrap();
+        assert_eq!(small.bytes, b"small");
+        let err = inspector
+            .extract_entry(name, &bytes, "large.txt")
+            .unwrap_err();
+        assert!(matches!(err, DocsError::ArchiveBomb(_)), "{name}: {err}");
+    }
 }
 
 #[tokio::test]

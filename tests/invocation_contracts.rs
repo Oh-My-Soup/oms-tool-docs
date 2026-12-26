@@ -20,8 +20,8 @@ use oms_sdk::{
 };
 use oms_tool_docs::{
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_MEDIA_READ_BYTES, DEFAULT_ROOT_HANDLE,
-    HARD_MAX_MEDIA_READ_BYTES, IMPLICIT_WORKSPACE_ROOT_HANDLE, ReadArchiveTool, ReadJsonTool,
-    ReadMediaMetaTool, ReadPdfTool, ReadSqliteTool,
+    HARD_MAX_MEDIA_READ_BYTES, IMPLICIT_WORKSPACE_ROOT_HANDLE, ReadArchiveTool, ReadDocumentTool,
+    ReadJsonTool, ReadMediaMetaTool, ReadSqliteTool,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -169,7 +169,7 @@ fn all_tools_derive_scoped_invocation_capabilities_and_footprints_for_default_an
 
     let cases: Vec<(Box<dyn Tool>, &str, u64)> = vec![
         (
-            Box::new(ReadPdfTool::new()),
+            Box::new(ReadDocumentTool::new()),
             "docs/spec.html",
             u64::try_from(DEFAULT_MAX_INPUT_BYTES).unwrap(),
         ),
@@ -291,7 +291,7 @@ fn all_tools_derive_scoped_invocation_capabilities_and_footprints_for_default_an
     // Bound `workspace_root` tools reject unbound custom `root_handle` in `invocation_capabilities`.
     let temp = TempDir::new().unwrap();
     let bound_tools: Vec<Box<dyn Tool>> = vec![
-        Box::new(ReadPdfTool::new().with_workspace_root(temp.path())),
+        Box::new(ReadDocumentTool::new().with_workspace_root(temp.path())),
         Box::new(ReadArchiveTool::new().with_workspace_root(temp.path())),
         Box::new(ReadSqliteTool::new().with_workspace_root(temp.path())),
         Box::new(ReadJsonTool::new().with_workspace_root(temp.path())),
@@ -331,7 +331,11 @@ async fn all_tools_execute_with_exact_invocation_capabilities_as_granted_capabil
     ]));
 
     let tools: Vec<(Box<dyn Tool>, &str, &str)> = vec![
-        (Box::new(ReadPdfTool::new()), "read_pdf", "docs/page.html"),
+        (
+            Box::new(ReadDocumentTool::new()),
+            "read_document",
+            "docs/page.html",
+        ),
         (
             Box::new(ReadArchiveTool::new()),
             "read_archive",
@@ -419,7 +423,7 @@ async fn all_tools_reject_root_empty_paths_in_capabilities_and_execution() {
         Arc::new(DenyAllHostCapProxy::new("must reject root path before I/O"));
 
     let tools: Vec<(Box<dyn Tool>, &str)> = vec![
-        (Box::new(ReadPdfTool::new()), "read_pdf"),
+        (Box::new(ReadDocumentTool::new()), "read_document"),
         (Box::new(ReadArchiveTool::new()), "read_archive"),
         (Box::new(ReadSqliteTool::new()), "read_sqlite"),
         (Box::new(ReadJsonTool::new()), "read_json"),

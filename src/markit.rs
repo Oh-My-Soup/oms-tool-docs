@@ -1,7 +1,11 @@
-//! Pure-Rust bounded document reader (`MarkitReader`) and OMS Slot 3 tool (`ReadPdfTool`).
+//! Pure-Rust bounded document reader (`MarkitReader`) and OMS Slot 3 tool (`ReadDocumentTool`).
 //!
 //! Converts PDF, Office OOXML (`.docx`, `.xlsx`, `.pptx`), HTML, CSV, and TSV files into
 //! bounded Markdown plus structured metadata without spawning external binaries.
+//!
+//! [`ReadDocumentTool`] refuses PDF files. `lopdf` limits each stream, but neither the total nor the
+//! number of parsed objects, so a small file can use all memory. Only call [`MarkitReader`] on a
+//! PDF that you trust.
 
 pub(crate) mod markup;
 pub(crate) mod ooxml;
@@ -31,8 +35,12 @@ use crate::{
     },
 };
 
-/// Canonical OMS tool identifier for [`ReadPdfTool`].
-pub const READ_PDF_TOOL_ID: &str = "read_pdf";
+/// Why [`ReadDocumentTool`] returns no text for a PDF file.
+const PDF_UNAVAILABLE: &str =
+    "reading PDF files is not available: a small PDF can use all memory while it is parsed";
+
+/// Canonical OMS tool identifier for [`ReadDocumentTool`].
+pub const READ_DOCUMENT_TOOL_ID: &str = "read_document";
 
 /// Extracted document metadata common across PDF, OOXML, and HTML sources.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +98,8 @@ pub struct MarkitDocument {
 }
 
 /// Pure-Rust multi-format document-to-Markdown reader (PDF, DOCX, XLSX, PPTX, HTML, CSV, TSV).
+///
+/// The memory used for a PDF is not limited, so only pass PDF files that you trust.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MarkitReader {
     options: MarkitOptions,
@@ -158,20 +168,20 @@ impl MarkitReader {
     }
 }
 
-/// Configuration for [`ReadPdfTool`].
+/// Configuration for [`ReadDocumentTool`].
 #[derive(Debug, Clone)]
-pub struct ReadPdfConfig {
+pub struct ReadDocumentConfig {
     /// Optional confined workspace directory. When `None`, reads route via `HostCapProxy`.
     pub workspace_root: Option<PathBuf>,
     /// Maximum file size read into memory.
     pub max_input_bytes: usize,
     /// Default maximum output Markdown bytes.
     pub max_output_bytes: usize,
-    /// Decompression bomb bounds for PDF and OOXML streams.
+    /// Decompression bomb bounds for OOXML streams.
     pub decompression: DecompressionPolicy,
 }
 
-impl Default for ReadPdfConfig {
+impl Default for ReadDocumentConfig {
     fn default() -> Self {
         Self {
             workspace_root: None,
@@ -182,21 +192,21 @@ impl Default for ReadPdfConfig {
     }
 }
 
-/// Confined OMS Slot 3 tool (`read_pdf`) backed by [`MarkitReader`], supporting PDF, Office
-/// OOXML (`.docx`, `.xlsx`, `.pptx`), HTML, CSV, and TSV documents.
+/// Confined OMS Slot 3 tool (`read_document`) backed by [`MarkitReader`], supporting Office OOXML
+/// (`.docx`, `.xlsx`, `.pptx`), HTML, CSV, and TSV documents. PDF files are refused.
 #[derive(Debug, Clone, Default)]
-pub struct ReadPdfTool {
-    config: ReadPdfConfig,
+pub struct ReadDocumentTool {
+    config: ReadDocumentConfig,
 }
 
-impl ReadPdfTool {
-    /// Create a brokered [`ReadPdfTool`] with default security bounds.
+impl ReadDocumentTool {
+    /// Create a brokered [`ReadDocumentTool`] with default security bounds.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create a [`ReadPdfTool`] with custom configuration.
-    pub const fn with_config(config: ReadPdfConfig) -> Self {
+    /// Create a [`ReadDocumentTool`] with custom configuration.
+    pub const fn with_config(config: ReadDocumentConfig) -> Self {
         Self { config }
     }
 
@@ -215,26 +225,22 @@ impl ReadPdfTool {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadPdfInput {
+struct ReadDocumentInput {
     #[serde(default)]
     root_handle: Option<String>,
     path: String,
     #[serde(default)]
     format: Option<DocumentFormat>,
     #[serde(default)]
-    start_page: Option<u32>,
-    #[serde(default)]
-    end_page: Option<u32>,
-    #[serde(default)]
     max_output_bytes: Option<usize>,
 }
 
 #[async_trait]
-impl Tool for ReadPdfTool {
+impl Tool for ReadDocumentTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
-            tool_id: READ_PDF_TOOL_ID.to_owned(),
-            description: "Extract bounded Markdown text and metadata from PDF, Office OOXML (`.docx`, `.xlsx`, `.pptx`), HTML, CSV, and TSV documents using pure-Rust parsers with decompression-bomb protection.".to_owned(),
+            tool_id: READ_DOCUMENT_TOOL_ID.to_owned(),
+            description: "Extract bounded Markdown text and metadata from Office OOXML (`.docx`, `.xlsx`, `.pptx`), HTML, CSV, and TSV documents using pure-Rust parsers with decompression-bomb protection. PDF files are not supported yet and return an error.".to_owned(),
             input_schema_json: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -242,9 +248,7 @@ impl Tool for ReadPdfTool {
                 "properties": {
                     "root_handle": { "type": "string", "minLength": 1, "description": "Optional workspace root handle (defaults to \"workspace\")." },
                     "path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to the document." },
-                    "format": { "type": "string", "enum": ["pdf", "docx", "xlsx", "pptx", "html", "csv", "tsv"], "description": "Optional explicit format override." },
-                    "start_page": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed start page (PDF only)." },
-                    "end_page": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end page (PDF only)." },
+                    "format": { "type": "string", "enum": ["docx", "xlsx", "pptx", "html", "csv", "tsv"], "description": "Optional explicit format override." },
                     "max_output_bytes": { "type": "integer", "minimum": 1, "maximum": HARD_MAX_OUTPUT_BYTES, "description": "Maximum UTF-8 bytes returned." }
                 }
             }),
@@ -261,10 +265,12 @@ impl Tool for ReadPdfTool {
         &self,
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let input: ReadPdfInput = serde_json::from_value(arguments.clone())
-            .map_err(|err| SdkError::InvalidArgument(format!("invalid read_pdf input: {err}")))?;
+        let input: ReadDocumentInput =
+            serde_json::from_value(arguments.clone()).map_err(|err| {
+                SdkError::InvalidArgument(format!("invalid read_document input: {err}"))
+            })?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let relative_path = parse_non_root_relative_path(&input.path, READ_PDF_TOOL_ID)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_DOCUMENT_TOOL_ID)?;
         let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
         Ok(single_file_fs_read_capabilities(
             self.config.workspace_root.as_deref(),
@@ -283,10 +289,12 @@ impl Tool for ReadPdfTool {
         invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        let input: ReadPdfInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|err| SdkError::InvalidArgument(format!("invalid read_pdf input: {err}")))?;
+        let input: ReadDocumentInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|err| {
+                SdkError::InvalidArgument(format!("invalid read_document input: {err}"))
+            })?;
         let root_handle = resolve_root_handle(input.root_handle)?;
-        let relative_path = parse_non_root_relative_path(&input.path, READ_PDF_TOOL_ID)?;
+        let relative_path = parse_non_root_relative_path(&input.path, READ_DOCUMENT_TOOL_ID)?;
         let max_input = self.config.max_input_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
         let max_output = clamp_byte_limit(
             input.max_output_bytes,
@@ -307,17 +315,25 @@ impl Tool for ReadPdfTool {
 
         let reader = MarkitReader::with_options(MarkitOptions {
             max_output_bytes: max_output,
-            start_page: input.start_page,
-            end_page: input.end_page,
             decompression: self.config.decompression,
+            ..MarkitOptions::default()
         });
         let format_override = input.format;
         let path_hint = relative_path.as_str().to_owned();
         let total_file_size = file_bytes.total_size;
         let raw_bytes = file_bytes.bytes;
-        let doc = run_blocking(&ctx.cancel, move || match format_override {
-            Some(fmt) => reader.read_bytes_with_format(fmt, &raw_bytes),
-            None => reader.read_bytes(&path_hint, &raw_bytes),
+        let doc = run_blocking(&ctx.cancel, move || {
+            let format =
+                format_override.or_else(|| MarkitReader::detect_format(&path_hint, &raw_bytes));
+            match format {
+                Some(DocumentFormat::Pdf) => {
+                    Err(DocsError::UnsupportedFormat(PDF_UNAVAILABLE.to_owned()))
+                }
+                Some(format) => reader.read_bytes_with_format(format, &raw_bytes),
+                None => Err(DocsError::UnsupportedFormat(format!(
+                    "unsupported document format for `{path_hint}` (expected docx, xlsx, pptx, html, csv, or tsv)"
+                ))),
+            }
         })
         .await?;
 

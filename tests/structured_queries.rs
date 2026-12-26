@@ -394,6 +394,68 @@ fn optional_postfix_suppresses_query_eval_errors_but_never_swallows_limit_exceed
 }
 
 #[test]
+fn yaml_with_several_documents_becomes_an_array_and_is_never_merged() {
+    let parse = |text: &str| StructuredQueryEngine::parse_document(StructuredFormat::Yaml, text);
+    let manifests = "---\nkind: Deployment\nreplicas: 2\n---\n# next\nkind: Service\n---\n";
+    assert_eq!(
+        parse(manifests).unwrap(),
+        json!([{"kind": "Deployment", "replicas": 2}, {"kind": "Service"}])
+    );
+    assert_eq!(
+        parse("---\nkind: Service\n...\n").unwrap(),
+        json!({"kind": "Service"})
+    );
+    // Read as a key, `--- kind` would end up in the first document.
+    assert!(matches!(
+        parse("kind: Deployment\n--- kind: Service\n"),
+        Err(DocsError::StructuredParse(_))
+    ));
+}
+
+#[test]
+fn yaml_block_scalars_keep_blank_lines_and_hash_signs() {
+    let yaml = concat!(
+        "script: |  # shell\n",
+        "  #!/bin/sh\n",
+        "\n",
+        "  echo hi # not a comment\n",
+        "  \ttabbed\n",
+        "    deeper: |\n",
+        "steps:\n",
+        "  - run: |-\n",
+        "      one\n",
+        "\n",
+        "      two\n",
+        "\n",
+        "    name: build\n",
+        "  - >\n",
+        "    folded\n",
+        "    text\n",
+        "\n",
+        "    new paragraph\n",
+        "last: |+\n",
+        "  end\n",
+        "\n",
+        "---\n",
+        "second: true\n",
+    );
+    assert_eq!(
+        StructuredQueryEngine::parse_document(StructuredFormat::Yaml, yaml).unwrap(),
+        json!([
+            {
+                "script": "#!/bin/sh\n\necho hi # not a comment\n\ttabbed\n  deeper: |\n",
+                "steps": [
+                    {"run": "one\n\ntwo", "name": "build"},
+                    "folded text\nnew paragraph\n",
+                ],
+                "last": "end\n\n",
+            },
+            {"second": true},
+        ])
+    );
+}
+
+#[test]
 fn yaml_empty_sequence_dashes_enforce_node_and_line_caps() {
     // 50,005 empty `-` entries stay below MAX_YAML_LINES (65,536) and must hit MAX_YAML_NODES (50,000).
     let dash_flood = "-\n".repeat(50_005);

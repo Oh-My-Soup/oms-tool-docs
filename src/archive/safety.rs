@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use crate::{bounds::DecompressionPolicy, error::DocsError};
+use crate::{archive::ArchiveEntryKind, bounds::DecompressionPolicy, error::DocsError};
 
 /// Maximum byte length permitted for an archive member path (`CS-37`).
 pub const MAX_ARCHIVE_PATH_BYTES: usize = 1_024;
@@ -99,6 +99,19 @@ pub fn validate_archive_entry_path(raw: &str) -> Result<Option<String>, DocsErro
     }
 
     Ok(Some(components.join("/")))
+}
+
+/// Refuse to read an entry that has no contents of its own.
+pub(crate) fn require_readable_entry(kind: ArchiveEntryKind, path: &str) -> Result<(), DocsError> {
+    match kind {
+        ArchiveEntryKind::File => Ok(()),
+        ArchiveEntryKind::Directory => Err(DocsError::InvalidInput(format!(
+            "archive entry `{path}` is a directory, not a file"
+        ))),
+        ArchiveEntryKind::Link => Err(DocsError::ZipSlip(format!(
+            "archive entry `{path}` is a link, and links are not followed"
+        ))),
+    }
 }
 
 /// Stateful decompression budget enforcing per-entry byte caps, cumulative archive byte caps,

@@ -4,15 +4,15 @@ Opt-in confined, bounded pure-Rust document (`markit`), archive, SQLite, JSON/YA
 
 ## Tools
 
-### `read_pdf` (`ReadPdfTool` / `MarkitReader`)
-- Pure-Rust bounded text and metadata extraction for **PDF** documents (`lopdf` with `#![forbid(unsafe_code)]`, `LoadOptions::max_decompressed_size`, and `extract_text_with_limit`).
+### `read_document` (`ReadDocumentTool` / `MarkitReader`)
 - Pure-Rust **Office OOXML** (`.docx`, `.xlsx`, `.pptx`) to Markdown conversion using bomb-safe ZIP decompression and `roxmltree` XML parsing.
 - Pure-Rust **HTML**, **CSV**, and **TSV** to Markdown conversion with strict depth, row, and output-size bounds.
+- **PDF files are not available yet**: the tool returns an error for them, because a small PDF can use all memory while it is parsed. `MarkitReader` can read PDF files that you trust.
 
 ### `read_archive` (`ReadArchiveTool` / `ArchiveInspector`)
 - Bounded listing and text-entry inspection for `.zip`, `.tar`, and `.tar.gz`/`.tgz` archives.
-- Strict **zip-slip** rejection (`..` traversal, absolute paths, drive prefixes, backslashes, NUL/control bytes, symlinks, hardlinks, and device nodes).
-- Strict **zip-bomb / decompression-ratio** protection enforcing per-entry byte caps, cumulative archive byte caps, entry count caps, and maximum compression-ratio limits using streaming `Read::take` bounds.
+- Strict **zip-slip** rejection (`..` traversal, absolute paths, drive prefixes, backslashes, NUL/control bytes, and device nodes). Symlinks and hardlinks are listed, but never followed or read.
+- Strict **zip-bomb / decompression-ratio** protection: byte and compression-ratio limits for the entry that is read, an entry count cap, and a ratio limit and a 256 MiB cap for the unpacked stream of a `.tar.gz` file.
 
 ### `read_sqlite` (`ReadSqliteTool` / `SqliteInspector`)
 - Multi-layered strictly **read-only** SQLite schema inspection and bounded `SELECT` query execution (Markdown/ASCII table or JSON output).
@@ -21,6 +21,7 @@ Opt-in confined, bounded pure-Rust document (`markit`), archive, SQLite, JSON/YA
 
 ### `read_json` (`ReadJsonTool` / `StructuredQueryEngine`)
 - Pure-Rust bounded structural path queries (`jq`-style `.a.b[0]`, slices, `.[]`, pipes `|`, `keys`, `length`, `type`, `select(...)`, `map(...)`, object/array construction, recursive descent `..`) across **JSON**, **JSONL/NDJSON**, **YAML**, and **TOML** without spawning external binaries.
+- A YAML file with several documents is read as an array of them, without the empty ones.
 - Built-in YAML parser enforces nesting depth and node limits, rejects alias bombs fail-closed, and avoids echoing raw input lines in error diagnostics.
 
 ### `read_media_meta` (`ReadMediaMetaTool` / `MediaMetaInspector`)

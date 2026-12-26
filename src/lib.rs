@@ -4,7 +4,7 @@
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` across the entire crate (`CS-15`, `CS-64`).
-//! - **Zero External Subprocesses**: PDF, OOXML (`.docx`/`.xlsx`/`.pptx`), HTML/CSV/TSV,
+//! - **Zero External Subprocesses**: OOXML (`.docx`/`.xlsx`/`.pptx`), HTML/CSV/TSV,
 //!   `.zip`/`.tar`/`.tar.gz`, JSON/JSONL/YAML/TOML (`jq`-style queries), and MP4/WebM/PNG/JPEG/
 //!   WebP/GIF/WAV/MP3/FLAC headers are all parsed in pure Rust.
 //! - **Strict Confinement**: File reads route exclusively through [`oms_sdk::HostCapProxy`]
@@ -12,8 +12,8 @@
 //!   or beneath an explicitly registered [`oms_platform_fs_safe::ConfinedRoot`] /
 //!   [`oms_platform_fs_safe::WorkspaceBoundary`].
 //! - **Zip-Slip & Decompression-Bomb Protection (`CS-37`)**: Archive and OOXML readers reject
-//!   `..` traversal, absolute paths, drive prefixes, backslashes, symlinks/hardlinks/devices,
-//!   excessive uncompressed sizes, entry counts, and excessive compression ratios.
+//!   `..` traversal, absolute paths, drive prefixes, backslashes, devices, excessive uncompressed
+//!   sizes, entry counts, and excessive compression ratios. Links are listed, but never followed.
 //! - **Multi-Layered Read-Only SQLite (`CS-34`)**: `ConfinedRoot` bounded reads into read-only
 //!   `deserialize_read_exact` (or `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW` with WAL/sidecar
 //!   rejection for direct file opens), `PRAGMA query_only = ON`, `PRAGMA trusted_schema = OFF`,
@@ -52,7 +52,7 @@ pub use error::DocsError;
 pub use io_bridge::BoundedFileBytes;
 pub use markit::{
     DocumentMetadata, MAX_PDF_PAGES_PER_READ, MarkitDocument, MarkitOptions, MarkitReader,
-    READ_PDF_TOOL_ID, ReadPdfConfig, ReadPdfTool, decode_html_entities,
+    READ_DOCUMENT_TOOL_ID, ReadDocumentConfig, ReadDocumentTool, decode_html_entities,
 };
 pub use media::{
     AudioStreamInfo, HARD_MAX_MEDIA_READ_BYTES, ImageStreamInfo, MediaMetaInspector, MediaMetadata,
@@ -106,12 +106,12 @@ pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
 }
 
 /// Build a ready-to-serve brokered [`RpcToolServer`] hosting all 5 read-only document/media tools
-/// (`read_pdf`, `read_archive`, `read_sqlite`, `read_json`, `read_media_meta`).
+/// (`read_document`, `read_archive`, `read_sqlite`, `read_json`, `read_media_meta`).
 pub fn build_rpc_server() -> RpcToolServer {
     let limits = WireLimits::default();
     RpcToolServer::new(handshake_info(&limits))
         .with_limits(limits)
-        .with_tool(Arc::new(ReadPdfTool::new()))
+        .with_tool(Arc::new(ReadDocumentTool::new()))
         .with_tool(Arc::new(ReadArchiveTool::new()))
         .with_tool(Arc::new(ReadSqliteTool::new()))
         .with_tool(Arc::new(ReadJsonTool::new()))
@@ -126,7 +126,7 @@ pub fn build_rpc_server_with_workspace(workspace_root: impl Into<PathBuf>) -> Rp
     RpcToolServer::new(handshake_info(&limits))
         .with_limits(limits)
         .with_tool(Arc::new(
-            ReadPdfTool::new().with_workspace_root(root.clone()),
+            ReadDocumentTool::new().with_workspace_root(root.clone()),
         ))
         .with_tool(Arc::new(
             ReadArchiveTool::new().with_workspace_root(root.clone()),

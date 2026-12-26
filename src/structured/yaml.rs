@@ -2,7 +2,8 @@
 //!
 //! Supports nested block mappings, block sequences (`- item`, `- key: val`, indentless sequences),
 //! inline flow mappings (`{...}`) and sequences (`[...]`), quoted strings with escapes, block
-//! scalars (`|`, `|-`, `>`, `>-`), booleans, nulls, integers/floats, and `#` comments.
+//! scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`), booleans, nulls, integers/floats, `#` comments, and
+//! files with several documents, which become an array.
 //! Rejects YAML anchors/aliases (`&`/`*`) fail-closed to eliminate alias-expansion bombs, and
 //! never echoes raw input lines in error diagnostics.
 
@@ -24,6 +25,9 @@ struct YamlLine<'src> {
     line_no: usize,
     indent: usize,
     content: &'src str,
+    /// Source lines of the block scalar that this line starts. Comments and blank lines in it are
+    /// part of the text.
+    block: &'src str,
 }
 
 struct ParseBudget {
@@ -74,12 +78,29 @@ fn split_next_yaml_line(rest: &str) -> Option<(&str, &str)> {
     Some((rest, ""))
 }
 
-/// Parse a YAML document into a [`serde_json::Value`] under strict depth, line, and node limits.
+/// Parse YAML into a [`serde_json::Value`] under strict depth, line, and node limits. A file with
+/// several documents becomes an array of them, without the empty ones.
 pub(crate) fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, DocsError> {
-    let mut remaining = yaml_src.strip_prefix('\u{feff}').unwrap_or(yaml_src);
+    let documents = split_documents(yaml_src)?;
+    let mut budget = ParseBudget::new();
+    let mut values = Vec::with_capacity(documents.len());
+    for lines in &documents {
+        values.push(parse_document(lines, &mut budget)?);
+    }
 
+    if values.len() > 1 {
+        return Ok(Value::Array(values));
+    }
+    Ok(values.pop().unwrap_or_else(|| Value::Object(Map::new())))
+}
+
+/// The lines with content of each document that is not empty.
+fn split_documents(yaml_src: &str) -> Result<Vec<Vec<YamlLine<'_>>>, DocsError> {
+    let mut remaining = yaml_src.strip_prefix('\u{feff}').unwrap_or(yaml_src);
+    let mut documents = Vec::new();
     let mut lines: Vec<YamlLine<'_>> = Vec::new();
     let mut line_no = 0_usize;
+    let mut buffered_lines = 0_usize;
     while let Some((raw_line, next_remaining)) = split_next_yaml_line(remaining) {
         remaining = next_remaining;
         line_no = line_no.saturating_add(1);
@@ -97,27 +118,87 @@ pub(crate) fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, DocsError> {
         let indent = without_comment.len().saturating_sub(content.len());
         let trimmed = content.trim_end();
         if indent == 0 && (trimmed == "---" || trimmed == "...") {
+            if !lines.is_empty() {
+                documents.push(std::mem::take(&mut lines));
+            }
             continue;
         }
-        if lines.len() >= MAX_YAML_LINES {
+        if indent == 0 && trimmed.starts_with("--- ") {
+            return Err(DocsError::StructuredParse(format!(
+                "YAML content on the same line as `---` is not supported at line {line_no}"
+            )));
+        }
+        if buffered_lines >= MAX_YAML_LINES {
             return Err(DocsError::LimitExceeded(format!(
                 "YAML document exceeds maximum line limit ({MAX_YAML_LINES})"
             )));
         }
-        lines.push(YamlLine {
+        buffered_lines = buffered_lines.saturating_add(1);
+
+        let mut line = YamlLine {
             line_no,
             indent,
             content: trimmed,
-        });
+            block: "",
+        };
+        if let Some(parent_indent) = block_scalar_parent(indent, trimmed) {
+            let (block, after_block, block_lines) = split_block_scalar(remaining, parent_indent);
+            line.block = block;
+            remaining = after_block;
+            line_no = line_no.saturating_add(block_lines);
+        }
+        lines.push(line);
     }
 
-    let Some(first) = lines.first() else {
-        return Ok(Value::Object(Map::new()));
-    };
+    if !lines.is_empty() {
+        documents.push(lines);
+    }
+    Ok(documents)
+}
 
+/// The column that the text of a block scalar must be right of, if `content` starts one.
+fn block_scalar_parent(indent: usize, content: &str) -> Option<usize> {
+    let entry = content.strip_prefix("- ").map_or(content, str::trim_start);
+    if is_sequence_item(content) && is_block_scalar_indicator(entry) {
+        return Some(indent);
+    }
+
+    let (_, value) = split_mapping_entry(entry)?;
+    let key_column = indent.saturating_add(content.len().saturating_sub(entry.len()));
+    is_block_scalar_indicator(value).then_some(key_column)
+}
+
+/// Split `rest` after the text of a block scalar. Returns the text, what follows it, and the number
+/// of its lines.
+fn split_block_scalar(rest: &str, parent_indent: usize) -> (&str, &str, usize) {
+    let mut remaining = rest;
+    let mut line_count = 0_usize;
+    let mut text_indent: Option<usize> = None;
+    while let Some((line, after_line)) = split_next_yaml_line(remaining) {
+        if !line.trim().is_empty() {
+            let indent = leading_spaces(line);
+            // The first line with text sets the indentation of the others.
+            if indent <= parent_indent || indent < *text_indent.get_or_insert(indent) {
+                break;
+            }
+        }
+        remaining = after_line;
+        line_count = line_count.saturating_add(1);
+    }
+
+    let block_len = rest.len().saturating_sub(remaining.len());
+    (rest.get(..block_len).unwrap_or(""), remaining, line_count)
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.len()
+        .saturating_sub(line.trim_start_matches(' ').len())
+}
+
+fn parse_document(lines: &[YamlLine<'_>], budget: &mut ParseBudget) -> Result<Value, DocsError> {
     let mut pos = 0_usize;
-    let mut budget = ParseBudget::new();
-    let root = parse_block(&lines, &mut pos, first.indent, 0, &mut budget)?;
+    let first_indent = lines.first().map_or(0, |line| line.indent);
+    let root = parse_block(lines, &mut pos, first_indent, 0, budget)?;
     if let Some(trailing) = lines.get(pos) {
         return Err(DocsError::StructuredParse(format!(
             "unexpected trailing YAML content at line {}",
@@ -239,6 +320,7 @@ fn parse_sequence(
             break;
         }
         check_yaml_depth(item_depth)?;
+        let line = *line;
         let line_no = line.line_no;
         let rest = line.content.strip_prefix("- ").map_or("", str::trim_start);
         *pos = pos.saturating_add(1);
@@ -265,15 +347,8 @@ fn parse_sequence(
             let mut map = Map::new();
             budget.record_node()?;
             let key = parse_yaml_key(key_raw, line_no)?;
-            let first_val = parse_mapping_value(
-                val_raw,
-                line_no,
-                item_indent,
-                lines,
-                pos,
-                value_depth,
-                budget,
-            )?;
+            let first_val =
+                parse_mapping_value(val_raw, line, item_indent, lines, pos, value_depth, budget)?;
             map.insert(key, first_val);
 
             while let Some(cont) = lines.get(*pos) {
@@ -295,8 +370,8 @@ fn parse_sequence(
                         cont.line_no
                     )));
                 };
-                let cont_line = cont.line_no;
-                let k2 = parse_yaml_key(k2_raw, cont_line)?;
+                let cont_line = *cont;
+                let k2 = parse_yaml_key(k2_raw, cont_line.line_no)?;
                 *pos = pos.saturating_add(1);
                 let v2 = parse_mapping_value(
                     v2_raw,
@@ -311,9 +386,8 @@ fn parse_sequence(
             }
             items.push(Value::Object(map));
         } else if is_block_scalar_indicator(rest) {
-            let scalar = consume_block_scalar(rest, expected_indent, lines, pos);
             budget.record_node()?;
-            items.push(Value::String(scalar));
+            items.push(Value::String(block_scalar_text(rest, line.block)));
         } else {
             let value = parse_value_expr(rest, line_no, item_depth, budget)?;
             items.push(value);
@@ -354,13 +428,12 @@ fn parse_mapping(
                 line.line_no
             )));
         };
-        let line_no = line.line_no;
-        let key = parse_yaml_key(key_raw, line_no)?;
+        let key = parse_yaml_key(key_raw, line.line_no)?;
         *pos = pos.saturating_add(1);
 
         let value = parse_mapping_value(
             val_raw,
-            line_no,
+            *line,
             expected_indent,
             lines,
             pos,
@@ -375,7 +448,7 @@ fn parse_mapping(
 
 fn parse_mapping_value(
     val_raw: &str,
-    line_no: usize,
+    line: YamlLine<'_>,
     parent_indent: usize,
     lines: &[YamlLine<'_>],
     pos: &mut usize,
@@ -385,9 +458,8 @@ fn parse_mapping_value(
     check_yaml_depth(depth)?;
     let trimmed = val_raw.trim();
     if is_block_scalar_indicator(trimmed) {
-        let scalar = consume_block_scalar(trimmed, parent_indent, lines, pos);
         budget.record_node()?;
-        return Ok(Value::String(scalar));
+        return Ok(Value::String(block_scalar_text(trimmed, line.block)));
     }
     if trimmed.is_empty() {
         if let Some(next_line) = lines.get(*pos) {
@@ -401,40 +473,56 @@ fn parse_mapping_value(
         budget.record_node()?;
         return Ok(Value::Null);
     }
-    parse_value_expr(trimmed, line_no, depth, budget)
+    parse_value_expr(trimmed, line.line_no, depth, budget)
 }
 
 fn is_block_scalar_indicator(val: &str) -> bool {
     matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+")
 }
 
-fn consume_block_scalar(
-    indicator: &str,
-    parent_indent: usize,
-    lines: &[YamlLine<'_>],
-    pos: &mut usize,
-) -> String {
-    let folded = indicator.starts_with('>');
-    let mut collected = Vec::new();
-    let mut base_indent: Option<usize> = None;
+/// Text of a block scalar from its source lines. `>` joins neighboring lines with a space, except
+/// around blank and further indented ones.
+fn block_scalar_text(indicator: &str, block: &str) -> String {
+    let is_folded = indicator.starts_with('>');
+    let mut text = String::with_capacity(block.len());
+    let mut text_indent: Option<usize> = None;
+    let mut blank_lines = 0_usize;
+    let mut was_indented: Option<bool> = None;
+    let mut remaining = block;
 
-    while let Some(line) = lines.get(*pos) {
-        if line.indent <= parent_indent {
-            break;
+    while let Some((raw_line, after_line)) = split_next_yaml_line(remaining) {
+        remaining = after_line;
+        if text_indent.is_none() && !raw_line.trim().is_empty() {
+            text_indent = Some(leading_spaces(raw_line));
         }
-        let base = *base_indent.get_or_insert(line.indent);
-        let extra = line.indent.saturating_sub(base);
-        let mut text = " ".repeat(extra);
-        text.push_str(line.content);
-        collected.push(text);
-        *pos = pos.saturating_add(1);
+        let line = text_indent
+            .and_then(|indent| raw_line.get(indent..))
+            .unwrap_or("");
+        if line.is_empty() {
+            blank_lines = blank_lines.saturating_add(1);
+            continue;
+        }
+
+        let is_indented = line.starts_with([' ', '\t']);
+        match was_indented {
+            None => {}
+            Some(false) if is_folded && !is_indented && blank_lines == 0 => text.push(' '),
+            Some(false) if is_folded && !is_indented => {}
+            Some(_) => text.push('\n'),
+        }
+        text.extend(std::iter::repeat_n('\n', blank_lines));
+        text.push_str(line);
+        blank_lines = 0;
+        was_indented = Some(is_indented);
     }
 
-    if folded {
-        collected.join(" ")
-    } else {
-        collected.join("\n")
+    if was_indented.is_some() && !indicator.ends_with('-') {
+        text.push('\n');
     }
+    if indicator.ends_with('+') {
+        text.extend(std::iter::repeat_n('\n', blank_lines));
+    }
+    text
 }
 
 fn split_mapping_entry(content: &str) -> Option<(&str, &str)> {
