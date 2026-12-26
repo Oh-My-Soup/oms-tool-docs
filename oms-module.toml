@@ -1,0 +1,24 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-docs"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Confined, bounded pure-Rust document, archive, SQLite, JSON/YAML/TOML, and media metadata readers for OMS"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace"
+
+[interfaces.capabilities.constraints]
+max_read_bytes = 16777216
+allow_list_dir = false
+allow_subdirectories = true
