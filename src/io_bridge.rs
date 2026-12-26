@@ -206,10 +206,11 @@ pub(crate) fn resolve_authorized_read_budget(
     }
     let capped_requested = requested_max_bytes.clamp(1, HARD_MAX_INPUT_BYTES);
     if invocation.granted_capabilities.is_empty() {
-        return Ok(AuthorizedReadBudget {
-            effective_max_bytes: capped_requested,
-            grant_limit_bytes: None,
-        });
+        return Err(DocsError::CapabilityDenied(format!(
+            "fs_read denied for `{}` under root `{}`: no capabilities were granted",
+            relative_path.as_str(),
+            root_handle.as_str()
+        )));
     }
 
     let mut matched_any = false;

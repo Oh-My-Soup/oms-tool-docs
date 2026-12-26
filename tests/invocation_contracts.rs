@@ -430,6 +430,34 @@ async fn all_tools_reject_root_empty_paths_in_capabilities_and_execution() {
         (Box::new(ReadMediaMetaTool::new()), "read_media_meta"),
     ];
 
+    for (tool, tool_id, path) in [
+        (
+            Box::new(ReadDocumentTool::new()) as Box<dyn Tool>,
+            "read_document",
+            "doc.md",
+        ),
+        (Box::new(ReadArchiveTool::new()), "read_archive", "data.zip"),
+        (Box::new(ReadSqliteTool::new()), "read_sqlite", "data.db"),
+        (Box::new(ReadJsonTool::new()), "read_json", "data.json"),
+        (
+            Box::new(ReadMediaMetaTool::new()),
+            "read_media_meta",
+            "video.mp4",
+        ),
+    ] {
+        let error = tool
+            .execute(
+                make_invocation(tool_id, json!({"path": path}), Vec::new()),
+                make_ctx(Arc::clone(&deny_proxy)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SdkError::CapabilityDenied(_)),
+            "{tool_id} must reject an empty capability envelope, got {error}"
+        );
+    }
+
     for (tool, tool_id) in tools {
         for bad_path in ["", ".", "./"] {
             let args = json!({ "path": bad_path });
