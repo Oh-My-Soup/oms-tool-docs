@@ -13,8 +13,9 @@ use lopdf::{
     content::{Content, Operation},
 };
 use oms_contracts::{
-    BranchId, CapabilitySpec, ContentBlock, LogicalCallId, ModuleManifest, ModuleTransport,
-    ResourceHandleId, SessionId, ToolInvocation, TrustClass, TurnId,
+    BranchId, CapabilitySpec, ContentBlock, FsConstraints, LogicalCallId, ModuleManifest,
+    ModuleTransport, RelativeResourcePath, ResourceHandleId, SessionId, ToolInvocation, TrustClass,
+    TurnId,
 };
 use oms_sdk::{
     CancelSignal, EarlierSettled, HostCapProxy, HostFsListRequest, HostFsListResponse,
@@ -71,6 +72,9 @@ impl HostCapProxy for MemoryHostProxy {
 }
 
 fn make_invocation(tool_id: &str, args: serde_json::Value) -> ToolInvocation {
+    let root_handle =
+        ResourceHandleId::new(args["root_handle"].as_str().unwrap_or("workspace")).unwrap();
+    let relative_path = RelativeResourcePath::parse(args["path"].as_str().unwrap()).unwrap();
     ToolInvocation {
         logical_call_id: LogicalCallId::initial(),
         tool_id: tool_id.to_owned(),
@@ -79,7 +83,11 @@ fn make_invocation(tool_id: &str, args: serde_json::Value) -> ToolInvocation {
         branch_id: BranchId::initial(),
         turn_id: TurnId::initial(),
         binding: None,
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(relative_path),
+            constraints: FsConstraints::default(),
+        }],
     }
 }
 
