@@ -4,7 +4,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
-use oms_contracts::{BranchId, ContentBlock, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_contracts::{
+    BranchId, CapabilitySpec, ContentBlock, FsConstraints, LogicalCallId, RelativeResourcePath,
+    ResourceHandleId, SessionId, ToolInvocation, TurnId,
+};
 use oms_sdk::{
     CancelSignal, EarlierSettled, HostCapProxy, HostFsListRequest, HostFsListResponse,
     HostFsReadRequest, HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
@@ -56,6 +59,9 @@ impl HostCapProxy for CountingWindowProxy {
 }
 
 fn make_invocation(args: serde_json::Value) -> ToolInvocation {
+    let root_handle =
+        ResourceHandleId::new(args["root_handle"].as_str().unwrap_or("workspace")).unwrap();
+    let relative_path = RelativeResourcePath::parse(args["path"].as_str().unwrap()).unwrap();
     ToolInvocation {
         logical_call_id: LogicalCallId::initial(),
         tool_id: "read_media_meta".to_owned(),
@@ -64,7 +70,11 @@ fn make_invocation(args: serde_json::Value) -> ToolInvocation {
         branch_id: BranchId::initial(),
         turn_id: TurnId::initial(),
         binding: None,
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(relative_path),
+            constraints: FsConstraints::default(),
+        }],
     }
 }
 
