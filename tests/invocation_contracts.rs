@@ -1,11 +1,17 @@
 //! Behavior-named integration tests verifying `Tool::invocation_capabilities`,
 //! `Tool::invocation_footprint`, workspace handle consistency, narrow subpath grants,
-//! read-after-write conflict serialization, and root-path rejection across all 5 tools.
+//! read-after-write conflict serialization, root-path rejection, and fail-closed
+//! empty-capability-envelope denial across all 5 tools.
 
 use std::{
     collections::BTreeMap,
+    fs,
     io::{Cursor, Write as _},
-    sync::Arc,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -52,6 +58,60 @@ impl HostCapProxy for RootAwareMemoryProxy {
         let Some(bytes) = self.files.get(&key) else {
             return Err(SdkError::NotFound(format!("{}:{}", key.0, key.1)));
         };
+        let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let start = usize::try_from(req.offset)
+            .unwrap_or(bytes.len())
+            .min(bytes.len());
+        let max_len = usize::try_from(req.max_bytes).unwrap_or(0);
+        let end = start.saturating_add(max_len).min(bytes.len());
+        Ok(HostFsReadResponse {
+            content: bytes[start..end].to_vec(),
+            eof: end >= bytes.len(),
+            total_size,
+        })
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Ok(HostFsListResponse {
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+}
+
+struct TempDirHostCapProxy {
+    root: PathBuf,
+    fs_read_calls: AtomicUsize,
+}
+
+impl TempDirHostCapProxy {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            fs_read_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn fs_read_calls(&self) -> usize {
+        self.fs_read_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl HostCapProxy for TempDirHostCapProxy {
+    async fn fs_read(&self, req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.fs_read_calls.fetch_add(1, Ordering::SeqCst);
+        let mut full_path = self.root.clone();
+        for segment in req.relative_path.as_str().split('/') {
+            full_path.push(segment);
+        }
+        let bytes = fs::read(&full_path).map_err(|err| {
+            SdkError::NotFound(format!(
+                "{}:{}: {err}",
+                req.root_handle.as_str(),
+                req.relative_path.as_str()
+            ))
+        })?;
         let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let start = usize::try_from(req.offset)
             .unwrap_or(bytes.len())
@@ -133,7 +193,7 @@ fn build_minimal_sqlite() -> Vec<u8> {
     conn.execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")
         .unwrap();
     drop(conn);
-    let bytes = std::fs::read(&db_path).unwrap();
+    let bytes = fs::read(&db_path).unwrap();
     dir.close().unwrap();
     bytes
 }
@@ -457,4 +517,161 @@ async fn all_tools_reject_root_empty_paths_in_capabilities_and_execution() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn all_tools_deny_empty_capability_envelope_in_brokered_and_confined_modes() {
+    let workspace = TempDir::new().unwrap();
+    let docs_dir = workspace.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(
+        docs_dir.join("page.html"),
+        b"<html><body><h1>Hello</h1></body></html>",
+    )
+    .unwrap();
+    fs::write(docs_dir.join("pack.zip"), build_minimal_zip()).unwrap();
+    fs::write(docs_dir.join("store.sqlite"), build_minimal_sqlite()).unwrap();
+    fs::write(docs_dir.join("state.json"), br#"{"status":"ok"}"#).unwrap();
+    fs::write(docs_dir.join("icon.png"), build_minimal_png()).unwrap();
+
+    let permitting_proxy = Arc::new(TempDirHostCapProxy::new(workspace.path().to_path_buf()));
+    let proxy: Arc<dyn HostCapProxy> = permitting_proxy.clone();
+
+    let brokered_tools: Vec<(Box<dyn Tool>, &str, &str)> = vec![
+        (
+            Box::new(ReadDocumentTool::new()),
+            "read_document",
+            "docs/page.html",
+        ),
+        (
+            Box::new(ReadArchiveTool::new()),
+            "read_archive",
+            "docs/pack.zip",
+        ),
+        (
+            Box::new(ReadSqliteTool::new()),
+            "read_sqlite",
+            "docs/store.sqlite",
+        ),
+        (
+            Box::new(ReadJsonTool::new()),
+            "read_json",
+            "docs/state.json",
+        ),
+        (
+            Box::new(ReadMediaMetaTool::new()),
+            "read_media_meta",
+            "docs/icon.png",
+        ),
+    ];
+
+    for (tool, tool_id, path) in brokered_tools {
+        let args = json!({ "path": path });
+        let explicit_caps = tool.invocation_capabilities(&args).unwrap();
+
+        // Positive control: the exact same tool and file succeed against the permitting proxy
+        // when explicit capabilities are granted.
+        let calls_before_granted = permitting_proxy.fs_read_calls();
+        let granted_out = tool
+            .execute(
+                make_invocation(tool_id, args.clone(), explicit_caps),
+                make_ctx(Arc::clone(&proxy)),
+            )
+            .await
+            .unwrap();
+        assert!(!granted_out.is_error);
+        assert!(
+            permitting_proxy.fs_read_calls() > calls_before_granted,
+            "{tool_id} positive control must read through the permitting proxy"
+        );
+
+        // Regression check: an empty capability envelope must fail closed before any broker I/O.
+        let calls_before_denied = permitting_proxy.fs_read_calls();
+        let denied_err = tool
+            .execute(
+                make_invocation(tool_id, args, Vec::new()),
+                make_ctx(Arc::clone(&proxy)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &denied_err,
+                SdkError::CapabilityDenied(msg) if msg.contains("no capabilities were granted")
+            ),
+            "{tool_id} brokered mode must deny empty capability envelope with explicit reason, got {denied_err}"
+        );
+        assert_eq!(
+            permitting_proxy.fs_read_calls(),
+            calls_before_denied,
+            "{tool_id} must not issue fs_read calls when granted_capabilities is empty"
+        );
+    }
+
+    let confined_tools: Vec<(Box<dyn Tool>, &str, &str)> = vec![
+        (
+            Box::new(ReadDocumentTool::new().with_workspace_root(workspace.path())),
+            "read_document",
+            "docs/page.html",
+        ),
+        (
+            Box::new(ReadArchiveTool::new().with_workspace_root(workspace.path())),
+            "read_archive",
+            "docs/pack.zip",
+        ),
+        (
+            Box::new(ReadSqliteTool::new().with_workspace_root(workspace.path())),
+            "read_sqlite",
+            "docs/store.sqlite",
+        ),
+        (
+            Box::new(ReadJsonTool::new().with_workspace_root(workspace.path())),
+            "read_json",
+            "docs/state.json",
+        ),
+        (
+            Box::new(ReadMediaMetaTool::new().with_workspace_root(workspace.path())),
+            "read_media_meta",
+            "docs/icon.png",
+        ),
+    ];
+
+    let calls_before_confined = permitting_proxy.fs_read_calls();
+    for (tool, tool_id, path) in confined_tools {
+        let args = json!({ "path": path });
+        let explicit_caps = tool.invocation_capabilities(&args).unwrap();
+
+        // Positive control in confined workspace_root mode.
+        let granted_out = tool
+            .execute(
+                make_invocation(tool_id, args.clone(), explicit_caps),
+                make_ctx(Arc::clone(&proxy)),
+            )
+            .await
+            .unwrap();
+        assert!(!granted_out.is_error);
+
+        // Regression check: confined workspace_root mode must also fail closed on empty grants.
+        let denied_err = tool
+            .execute(
+                make_invocation(tool_id, args, Vec::new()),
+                make_ctx(Arc::clone(&proxy)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &denied_err,
+                SdkError::CapabilityDenied(msg) if msg.contains("no capabilities were granted")
+            ),
+            "{tool_id} confined mode must deny empty capability envelope with explicit reason, got {denied_err}"
+        );
+    }
+    assert_eq!(
+        permitting_proxy.fs_read_calls(),
+        calls_before_confined,
+        "confined workspace_root mode must read locally rather than via broker"
+    );
+
+    workspace.close().unwrap();
 }

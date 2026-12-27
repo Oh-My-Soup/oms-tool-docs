@@ -66,6 +66,9 @@ fn create_sample_db(db_path: &Path) {
 }
 
 fn make_invocation(args: serde_json::Value) -> ToolInvocation {
+    let root_handle =
+        ResourceHandleId::new(args["root_handle"].as_str().unwrap_or("workspace")).unwrap();
+    let relative_path = RelativeResourcePath::parse(args["path"].as_str().unwrap()).unwrap();
     ToolInvocation {
         logical_call_id: LogicalCallId::initial(),
         tool_id: "read_sqlite".to_owned(),
@@ -74,7 +77,11 @@ fn make_invocation(args: serde_json::Value) -> ToolInvocation {
         branch_id: BranchId::initial(),
         turn_id: TurnId::initial(),
         binding: None,
-        granted_capabilities: Vec::new(),
+        granted_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle,
+            subpath: Some(relative_path),
+            constraints: FsConstraints::default(),
+        }],
     }
 }
 
